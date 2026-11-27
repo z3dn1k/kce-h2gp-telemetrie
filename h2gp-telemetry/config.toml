@@ -54,3 +54,13 @@ default_fan_duty = 70
 # Replay playback interval in milliseconds for Demo Mode (100 ms = 10 Hz)
 demo_interval_ms = 100
 
+# Race readability mode: true = rounded 2-decimal + auto-scaled units (kJ, mAh), false = 3-decimal detail
+compact_race_display = true
+
+# Refresh cadence in milliseconds for big live metric cards in Race mode (200 ms = 5 Hz; 0 = every frame)
+metric_update_interval_ms = 200
+
+# Light EMA smoothing factor (0.05..1.0) for V/I/P in Race mode (1.0 = no smoothing; critical spikes bypass)
+display_smoothing_alpha = 0.35
+
+

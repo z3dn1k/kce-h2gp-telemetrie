@@ -8,6 +8,7 @@ mod anomaly;
 mod config;
 mod datamanager;
 mod demo;
+mod display;
 mod error;
 mod logger;
 mod protocol;
@@ -16,6 +17,7 @@ mod serial;
 mod ui;
 
 use config::AppConfig;
+use display::{DisplayPrecisionMode, MetricDisplayState};
 use eframe::egui;
 use protocol::TelemetrySample;
 use std::collections::VecDeque;
@@ -202,6 +204,11 @@ pub struct TelemetryApp {
     pub active_report: Option<report::SessionReport>,
     /// Optional transient toast notification for report exports (message, display_until).
     pub report_toast: Option<(String, Instant)>,
+
+    /// Active numeric rounding / unit-scaling preset (`Race` vs `Detail`).
+    pub precision_mode: DisplayPrecisionMode,
+    /// Smoothed and cadence-throttled display state for steady race numeric readouts.
+    pub display_state: MetricDisplayState,
 }
 
 impl Default for TelemetryApp {
@@ -215,6 +222,11 @@ impl Default for TelemetryApp {
         let driver_code = config.default_driver_code.clone();
         let chart_window = config.default_chart_window_s;
         let anom_cap = config.anomaly_queue_capacity;
+        let precision_mode = if config.compact_race_display {
+            DisplayPrecisionMode::Race
+        } else {
+            DisplayPrecisionMode::Detail
+        };
         let available_ports = serial::detect_available_ports();
 
         // If configured port is not found or empty, choose the first detected port if any
@@ -258,6 +270,8 @@ impl Default for TelemetryApp {
             show_report_modal: false,
             active_report: None,
             report_toast: None,
+            precision_mode,
+            display_state: MetricDisplayState::new(),
         }
     }
 }
@@ -276,6 +290,7 @@ impl TelemetryApp {
     /// Starts live serial telemetry acquisition using the currently selected `port_name`.
     pub fn start_live(&mut self) {
         self.stop_worker();
+        self.display_state.reset();
         let running = Arc::new(AtomicBool::new(true));
         self.shutdown_signal = Some(running.clone());
         self.connection_state = ConnectionState::Live {
@@ -295,6 +310,7 @@ impl TelemetryApp {
     /// Starts replaying recorded historical telemetry from `data.csv`.
     pub fn start_demo(&mut self) {
         self.stop_worker();
+        self.display_state.reset();
         let running = Arc::new(AtomicBool::new(true));
         self.shutdown_signal = Some(running.clone());
         self.connection_state = ConnectionState::DemoMode {
@@ -311,6 +327,7 @@ impl TelemetryApp {
     /// Disconnects any active communication threads and resets PPS and health status.
     pub fn disconnect(&mut self) {
         self.stop_worker();
+        self.display_state.reset();
         self.connection_state = ConnectionState::Disconnected;
         self.pps = 0.0;
         self.pps_counter = 0;
@@ -320,6 +337,14 @@ impl TelemetryApp {
     /// Toggles the pause state of graph data streaming.
     pub fn toggle_pause(&mut self) {
         self.is_paused = !self.is_paused;
+    }
+
+    /// Toggles between `Race` (rounded/auto-scaled) and `Detail` (raw thousandths) display modes.
+    pub fn toggle_precision_mode(&mut self) {
+        self.precision_mode = self.precision_mode.toggle();
+        if let Some(sample) = &self.latest_sample {
+            self.display_state.force_publish_raw(sample, Instant::now());
+        }
     }
 
     /// Resets the history chart viewport to auto-bounds, restoring live rolling stream tracking.
@@ -399,16 +424,22 @@ impl eframe::App for TelemetryApp {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Num1) {
                     self.chart_tab = ChartTab::Voltage;
+                    self.recenter_chart();
                 } else if i.key_pressed(egui::Key::Num2) {
                     self.chart_tab = ChartTab::Current;
+                    self.recenter_chart();
                 } else if i.key_pressed(egui::Key::Num3) {
                     self.chart_tab = ChartTab::Power;
+                    self.recenter_chart();
                 } else if i.key_pressed(egui::Key::Num4) {
                     self.chart_tab = ChartTab::Energy;
+                    self.recenter_chart();
                 } else if i.key_pressed(egui::Key::Space) {
                     self.toggle_pause();
                 } else if i.key_pressed(egui::Key::R) {
                     self.recenter_chart();
+                } else if i.key_pressed(egui::Key::M) {
+                    self.toggle_precision_mode();
                 } else if i.key_pressed(egui::Key::C) {
                     if self.connection_state.is_connected() {
                         self.disconnect();
@@ -433,36 +464,40 @@ impl eframe::App for TelemetryApp {
             });
         }
 
-        // Process incoming screenshot events from egui
-        for event in &ctx.input(|i| i.raw.events.clone()) {
-            if let egui::Event::Screenshot { image, .. } = event {
-                let width = image.size[0] as u32;
-                let height = image.size[1] as u32;
-                let mut raw_bytes = Vec::with_capacity((width * height * 4) as usize);
-                for pixel in &image.pixels {
-                    raw_bytes.extend_from_slice(&pixel.to_array());
-                }
-                if let Some(rgba_img) = image::RgbaImage::from_raw(width, height, raw_bytes) {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let filename = format!("screenshot_{}.png", ts);
-                    match rgba_img.save(&filename) {
-                        Ok(()) => {
-                            println!("[screenshot] Successfully saved to {}", filename);
-                            self.screenshot_toast = Some((
-                                format!("Snímek uložen: {}", filename),
-                                Instant::now() + std::time::Duration::from_secs(4),
-                            ));
-                        }
-                        Err(e) => {
-                            eprintln!("[screenshot] Failed to save {}: {}", filename, e);
-                            self.screenshot_toast = Some((
-                                format!("Chyba ukládání: {}", e),
-                                Instant::now() + std::time::Duration::from_secs(4),
-                            ));
-                        }
+        // Process incoming screenshot events from egui without cloning the full raw event queue
+        let screenshot_img = ctx.input(|i| {
+            i.raw.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+        });
+        if let Some(image) = screenshot_img {
+            let width = image.size[0] as u32;
+            let height = image.size[1] as u32;
+            let mut raw_bytes = Vec::with_capacity((width * height * 4) as usize);
+            for pixel in &image.pixels {
+                raw_bytes.extend_from_slice(&pixel.to_array());
+            }
+            if let Some(rgba_img) = image::RgbaImage::from_raw(width, height, raw_bytes) {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let filename = format!("screenshot_{}.png", ts);
+                match rgba_img.save(&filename) {
+                    Ok(()) => {
+                        println!("[screenshot] Successfully saved to {}", filename);
+                        self.screenshot_toast = Some((
+                            format!("Snímek uložen: {}", filename),
+                            Instant::now() + std::time::Duration::from_secs(4),
+                        ));
+                    }
+                    Err(e) => {
+                        eprintln!("[screenshot] Failed to save {}: {}", filename, e);
+                        self.screenshot_toast = Some((
+                            format!("Chyba ukládání: {}", e),
+                            Instant::now() + std::time::Duration::from_secs(4),
+                        ));
                     }
                 }
             }
@@ -489,6 +524,7 @@ impl eframe::App for TelemetryApp {
                 self.record_anomaly(anom);
             }
             self.health_status = highest_severity.unwrap_or(SystemHealthStatus::Nominal);
+            let is_critical = matches!(highest_severity, Some(SystemHealthStatus::Critical));
 
             if sample.has_channel_data {
                 if !self.is_paused {
@@ -501,6 +537,8 @@ impl eframe::App for TelemetryApp {
                     };
                 }
 
+                self.display_state
+                    .push_sample(&sample, is_critical, &self.config, Instant::now());
                 self.latest_sample = Some(sample);
             } else if sample.has_rev3_aux {
                 self.latest_aux = Some(sample.rev3_aux);
@@ -700,5 +738,15 @@ mod tests {
         assert!(app.active_report.is_some());
         let rep = app.active_report.as_ref().unwrap();
         assert_eq!(rep.total_samples, 0);
+    }
+
+    #[test]
+    fn telemetry_app_toggle_precision_mode() {
+        let mut app = TelemetryApp::default();
+        assert_eq!(app.precision_mode, DisplayPrecisionMode::Race);
+        app.toggle_precision_mode();
+        assert_eq!(app.precision_mode, DisplayPrecisionMode::Detail);
+        app.toggle_precision_mode();
+        assert_eq!(app.precision_mode, DisplayPrecisionMode::Race);
     }
 }

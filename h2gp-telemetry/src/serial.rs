@@ -7,7 +7,9 @@
 use crate::error::TelemetryError;
 use crate::logger;
 use crate::protocol::{
-    decode_ina_channel, decode_rev3_aux, TelemetrySample, TELEMETRY_KIND_AUX, TELEMETRY_PACKET_SIZE,
+    decode_compact_channels, decode_ina_channel, decode_rev3_aux, PcChannelIntegrator,
+    TelemetrySample, TELEMETRY_COMPACT_PACKET_SIZE, TELEMETRY_KIND_AUX, TELEMETRY_KIND_COMPACT,
+    TELEMETRY_PACKET_SIZE,
 };
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +91,7 @@ fn run_serial_loop(
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 1024];
     let serial_start_time = std::time::Instant::now();
+    let mut integrator = PcChannelIntegrator::default();
 
     while is_running.load(Ordering::Relaxed) {
         // Check for outgoing commands from the UI
@@ -141,7 +144,7 @@ fn run_serial_loop(
                         let batt_data = decode_ina_channel(&payload[16..44]);
                         let fc_data = decode_ina_channel(&payload[44..72]);
 
-                        let sample = TelemetrySample {
+                        let mut sample = TelemetrySample {
                             timestamp_ms: serial_start_time.elapsed().as_millis() as u32,
                             batt: batt_data,
                             fc: fc_data,
@@ -150,9 +153,28 @@ fn run_serial_loop(
                             has_rev3_aux: false,
                         };
 
+                        integrator.integrate(&mut sample, false);
                         logger::append_to_csv(&sample, "data.csv");
                         tx.send(sample)
                             .map_err(|_| TelemetryError::ChannelDisconnected)?;
+                    } else if kind == TELEMETRY_KIND_COMPACT
+                        && payload.len() >= TELEMETRY_COMPACT_PACKET_SIZE
+                    {
+                        if let Some((batt_data, fc_data)) = decode_compact_channels(payload) {
+                            let mut sample = TelemetrySample {
+                                timestamp_ms: serial_start_time.elapsed().as_millis() as u32,
+                                batt: batt_data,
+                                fc: fc_data,
+                                rev3_aux: Default::default(),
+                                has_channel_data: true,
+                                has_rev3_aux: false,
+                            };
+
+                            integrator.integrate(&mut sample, true);
+                            logger::append_to_csv(&sample, "data.csv");
+                            tx.send(sample)
+                                .map_err(|_| TelemetryError::ChannelDisconnected)?;
+                        }
                     } else if kind == TELEMETRY_KIND_AUX {
                         let aux_data = decode_rev3_aux(payload);
                         let sample = TelemetrySample {

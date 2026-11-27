@@ -9,6 +9,7 @@ use std::fs;
 
 /// Global configuration settings for the H2GP telemetry desktop application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// Serial connection baud rate (standard for vehicle MCU: 115200).
     pub serial_baud_rate: u32,
@@ -60,6 +61,15 @@ pub struct AppConfig {
 
     /// Simulation playback sample interval in milliseconds for Demo Mode (100 ms = 10 Hz).
     pub demo_interval_ms: u64,
+
+    /// Enables Race display precision mode (2 decimals, auto-scaled units) by default.
+    pub compact_race_display: bool,
+
+    /// Update interval in milliseconds for large numeric cards in Race mode (0 = every frame).
+    pub metric_update_interval_ms: u64,
+
+    /// Exponential moving average factor (0.05..=1.0) for Race display smoothing (1.0 = raw).
+    pub display_smoothing_alpha: f64,
 }
 
 impl Default for AppConfig {
@@ -82,6 +92,9 @@ impl Default for AppConfig {
             default_driver_code: "SKL".to_string(),
             default_fan_duty: 70,
             demo_interval_ms: 100,
+            compact_race_display: true,
+            metric_update_interval_ms: 200,
+            display_smoothing_alpha: 0.35,
         }
     }
 }
@@ -97,6 +110,11 @@ impl AppConfig {
         self.default_fan_duty = self.default_fan_duty.clamp(0, 100);
         self.demo_interval_ms = self.demo_interval_ms.clamp(10, 5000);
         self.default_chart_window_s = self.default_chart_window_s.clamp(5.0, 600.0);
+        self.metric_update_interval_ms = self.metric_update_interval_ms.clamp(0, 1000);
+        if self.display_smoothing_alpha.is_nan() {
+            self.display_smoothing_alpha = 0.35;
+        }
+        self.display_smoothing_alpha = self.display_smoothing_alpha.clamp(0.05, 1.0);
         // Ensure warning thresholds are strictly above critical thresholds
         if self.anomaly_fc_vsag_v >= self.anomaly_fc_warn_vsag_v {
             self.anomaly_fc_vsag_v = self.anomaly_fc_warn_vsag_v - 1.0;
@@ -241,5 +259,36 @@ mod tests {
             cfg.anomaly_fc_vsag_v < cfg.anomaly_fc_warn_vsag_v,
             "Critical voltage sag must be below warning level"
         );
+    }
+
+    #[test]
+    fn load_partial_legacy_toml_uses_defaults_for_new_fields() {
+        let legacy = r#"
+            serial_baud_rate = 115200
+            default_port = "/dev/ttyUSB0"
+        "#;
+        let mut cfg: AppConfig =
+            toml::from_str(legacy).expect("Legacy partial TOML should deserialize with defaults");
+        cfg.validate();
+        assert_eq!(cfg.default_port, "/dev/ttyUSB0");
+        assert!(cfg.compact_race_display);
+        assert_eq!(cfg.metric_update_interval_ms, 200);
+        assert!((cfg.display_smoothing_alpha - 0.35).abs() < 1e-9);
+    }
+
+    #[test]
+    fn validate_clamps_display_settings() {
+        let mut cfg = AppConfig {
+            metric_update_interval_ms: 5000,
+            display_smoothing_alpha: 0.01,
+            ..Default::default()
+        };
+        cfg.validate();
+        assert_eq!(cfg.metric_update_interval_ms, 1000);
+        assert!((cfg.display_smoothing_alpha - 0.05).abs() < 1e-9);
+
+        cfg.display_smoothing_alpha = 2.5;
+        cfg.validate();
+        assert!((cfg.display_smoothing_alpha - 1.0).abs() < 1e-9);
     }
 }

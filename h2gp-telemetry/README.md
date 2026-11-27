@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![CI](https://github.com/z3dn1k/kce-h2gp-telemetrie/actions/workflows/ci.yml/badge.svg)](https://github.com/z3dn1k/kce-h2gp-telemetrie/actions/workflows/ci.yml)
 [![GUI](https://img.shields.io/badge/GUI-egui%200.31-blue.svg)](https://github.com/emilk/egui)
-[![Tests](https://img.shields.io/badge/tests-68%20passed-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-79%20passed-brightgreen.svg)]()
 [![Clippy](https://img.shields.io/badge/clippy-zero%20warnings-brightgreen.svg)]()
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-success.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-informational.svg)](LICENSE)
@@ -16,6 +16,7 @@ A high-performance, real-time telemetry acquisition, visualization, and diagnost
 
 - [Overview](#overview)
 - [Key Features](#key-features)
+- [Display Precision & Rounding Standard (`RACE` vs `DETAIL`)](#display-precision--rounding-standard-race-vs-detail)
 - [Architecture & Concurrency](#architecture--concurrency)
 - [Binary Communication Protocol](#binary-communication-protocol)
 - [Crates & Technical Justification](#crates--technical-justification)
@@ -51,6 +52,24 @@ Optimizing fuel consumption, managing capacitor state-of-charge, and preventing 
 - **Bidirectional Uplink Control**: Transmit JSON commands to the car MCU for cooling fan mode (Auto, Manual, Off), PWM duty percentage (0–100%), and matrix display driver callsign.
 - **Single-Point Non-Blocking Logging**: High-throughput buffered CSV streaming (`data.csv`) and anomaly logging (`anomalies.log`) decoupled from the rendering loop.
 - **Offline Demo Mode**: Replay recorded historical telemetry with synthetic monotonic clocks at a steady 10 Hz for testing without physical hardware.
+
+---
+
+## Display Precision & Rounding Standard (`RACE` vs `DETAIL`)
+
+To eliminate jittering `xx.xxx` thousandth noise and keep the pit-crew dashboard instantly readable during a 4-hour endurance race, live numeric cards default to **`RACE` mode** (toggleable at any time with the **`M`** key or toolbar button).
+
+| Quantity | `RACE` Mode (Default) | `DETAIL` Mode (`M` key) | Notes |
+|---|---|---|---|
+| **Voltage (`V`)** | **`0.01 V`** (2 decimals, e.g. `12.24 V`) | `0.001 V` (3 decimals) | Monospace digits + threshold color |
+| **Current (`A`)** | **`0.01 A`** (2 decimals, e.g. `2.41 A`) | `0.001 A` (3 decimals) | Green `< -0.2 A`, Amber/Red on overcurrent |
+| **Power (`W`)** | **`0.01 W`** (2 decimals, e.g. `189.98 W`) | `0.001 W` (3 decimals) | Derived on PC (`V × I`) if omitted by MCU |
+| **Temperature (`°C`)** | **`0.1 °C`** (1 decimal, e.g. `28.5 °C`) | `0.1 °C` (1 decimal) | Disconnected probe (`-127.0`) shown as `--` |
+| **Energy (`J / kJ / MJ`)** | Auto-scaled: **`0 J`** (`<1 kJ`), **`7.12 kJ`** (`≥1 kJ`), **`1.25 MJ`** (`≥1 MJ`) | `0.01 J` (unscaled `J`) | Prevents 8-digit overflow over 4h stints |
+| **Capacity (`mAh / Ah`)** | Auto-scaled: **`150 mAh`** (`<1 Ah`), **`1.25 Ah`** (`≥1 Ah`) | `0.0001 Ah` (unscaled `Ah`) | Clear mAh readout early in the stint |
+| **Card Refresh & Filter** | **5 Hz** (`200 ms`) + light EMA (`α = 0.35`) | Live raw every frame | Critical anomalies bypass smoothing immediately |
+
+> **Raw Precision Guarantee:** Rounding, unit auto-scaling, and 5 Hz card cadence apply **exclusively to the live UI metric cards**. `data.csv` logging, the real-time oscilloscope plots, anomaly detection (`anomaly.rs`), and post-race reports (`report.rs`) always operate on **full raw sensor precision** with zero delay.
 
 ---
 
@@ -106,7 +125,7 @@ To minimize serial bus latency and transmission overhead, raw text CSV streaming
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |       'H'     |      '2'      |      'G'      |      'P'      |  Magic (0x48, 0x32, 0x47, 0x50)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|     Kind      |    Reserved   |          Payload Length       |  Kind (1=Main, 42=Aux)
+|     Kind      |    Reserved   |          Payload Length       |  Kind (1=Main 88B, 2=Compact 12B, 42=Aux)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |          CRC / Sequence       |                                  Payload Data...
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -121,6 +140,11 @@ The main packet carries two 28-byte raw register slices from **Texas Instruments
 - **Power ($P$)**: 24-bit unsigned $\times (3.2 \times I_{LSB})\text{ W}$
 - **Energy ($E$)**: 40-bit unsigned $\times (16.0 \times P_{LSB})\text{ J}$
 - **Charge ($Ah$)**: 40-bit signed $\times \frac{I_{LSB}}{3600.0}\text{ Ah}$
+
+### Compact ESP32 Packet (`Kind = 2`, 12 bytes payload — Minimal Bandwidth Mode):
+To minimize radio/USB traffic from the ESP32, the vehicle MCU can send just **12 bytes** of raw measurements (`22 bytes` total with frame header) instead of full 88-byte INA228 register dumps:
+- Bytes `0..6` (`batt`) and `6..12` (`fc`), Little Endian: `V_mV` (`u16`), `I_mA` (`i16`), `T_d10` (`i16`, tenths of °C; `i16::MIN` = disconnected).
+- **Computed on PC (`protocol::PcChannelIntegrator`)**: instantaneous power ($P = V \cdot I$), cumulative energy ($E$ in J), cumulative charge ($Ah$), SMA/EMA smoothing, power-mix ratio, and anomaly checks. Full `Kind = 1` frames with omitted power/energy registers also fall back to PC-side calculation automatically.
 
 ### AUX Packet (Kind 42):
 Contains power board Rev3 auxiliary diagnostics:
@@ -163,6 +187,9 @@ default_chart_window_s = 30.0
 default_driver_code = "SKL"
 default_fan_duty = 70
 demo_interval_ms = 100
+compact_race_display = true
+metric_update_interval_ms = 200
+display_smoothing_alpha = 0.35
 ```
 
 ---
@@ -176,6 +203,9 @@ demo_interval_ms = 100
 | **`3`** | Power Tab | Switches oscilloscope to Instantaneous Power (W) |
 | **`4`** | Energy Tab | Switches oscilloscope to Cumulative Energy (J) |
 | **`Space`** | Pause / Resume | Freezes rolling chart updates for detailed spike inspection |
+| **`R`** | Recenter Chart | Restores live auto-following chart bounds |
+| **`M`** | Precision Mode | Toggles `RACE` (2 decimals, kJ/mAh) vs `DETAIL` (3 decimals) |
+| **`P`** | Post-Race Report | Opens/closes analytics summary and HTML/Markdown export modal |
 | **`C`** | Connect / Disconnect | Toggles live serial connection on the selected port |
 | **`D`** | Demo Mode | Toggles offline replay simulation from `data.csv` |
 
@@ -206,7 +236,7 @@ cargo run --release
 ## Testing & Code Quality
  
 ```bash
-# Run all 68 unit tests
+# Run all 79 unit tests
 cargo test
 
 # Run strict Clippy linter
@@ -217,15 +247,16 @@ cargo doc --no-deps --open
 ```
 
 ### Test Suite Summary:
-- **`protocol::tests` (23 tests)**: Sign extension (20-bit and 40-bit), INA228 LSB conversions, buffer underflow handling, and sentinel temperature mapping.
+- **`protocol::tests` (26 tests)**: Sign extension (20-bit and 40-bit), INA228 LSB conversions, PC-side power derivation, compact 12-byte ESP32 packet decoding, `PcChannelIntegrator`, buffer underflow handling, and sentinel temperature mapping.
+- **`display::tests` (5 tests)**: Race vs Detail rounding, zero sanitization, `J -> kJ -> MJ` and `mAh -> Ah` auto-scaling, disconnected probe `--` rendering, threshold coloring, and 5 Hz cadence + critical spike bypass.
 - **`datamanager::tests` (7 tests)**: Monotonicity reset guards, SMA rolling averages, min/max tracking, batch buffer draining, and summary exports.
-- **`config::tests` (6 tests)**: TOML serialization round-trips, default fallback handling, range validation, and disk persistence.
+- **`config::tests` (8 tests)**: TOML serialization round-trips, legacy partial TOML backward compatibility, default fallback handling, range validation, and disk persistence.
 - **`anomaly::tests` (10 tests)**: Voltage sag detection, overcurrent triggers, thermal safety limits, condition flags, and concurrent channel/aux short detection.
 - **`serial::tests` (3 tests)**: Port detection safety, max payload bounds constant, and USB frame magic bytes verification.
 - **`demo::tests` (2 tests, 1 ignored)**: CSV line parsing and validation rejection.
 - **`logger::tests` (3 tests)**: CSV header creation, anomaly formatted output, and immediate flush persistence.
 - **`report::tests` (5 tests)**: HTML/Markdown generation, HTML escaping, energy delta/regen calculations, timestamp slug formatting, and offline CSV analysis.
-- **`main::tests` (9 tests)**: Connection state transitions, uptime formatting, pause toggles, PPS reset, zoom controls, recenter, health badges, bounded alert queue rotation, and report modal triggering.
+- **`main::tests` (10 tests)**: Connection state transitions, uptime formatting, pause toggles, precision mode toggle, PPS reset, zoom controls, recenter, health badges, bounded alert queue rotation, and report modal triggering.
 
 ---
 

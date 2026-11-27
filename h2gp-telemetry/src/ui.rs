@@ -7,6 +7,9 @@
 //! - **Side Panel**: Bounded live anomaly log for rapid pit-crew situational awareness.
 //! - **Bottom Panels**: Running averages, power-mix indicator, cooling fan controls, and raw packet diagnostics.
 
+use crate::config::AppConfig;
+use crate::display::{self, DisplayPrecisionMode};
+use crate::protocol::ChannelData;
 use crate::serial;
 use crate::TelemetryApp;
 use eframe::egui;
@@ -57,76 +60,269 @@ impl std::fmt::Display for FanMode {
     }
 }
 
-// Helper to render large, clean metric blocks
-fn render_metric(
-    ui: &mut egui::Ui,
-    title: &str,
-    val_str: &str,
-    unit: &str,
-    sub_text: &str,
-    sub_text_2: &str,
+struct MetricCellSpec<'a> {
+    title: &'a str,
+    val_str: String,
+    unit: &'a str,
+    sub_text: String,
+    sub_text_2: String,
     title_color: egui::Color32,
-) {
-    ui.vertical(|ui| {
-        ui.add_space(2.0);
-        ui.label(
-            egui::RichText::new(title)
-                .color(title_color)
-                .size(10.0)
-                .strong(),
-        );
+    value_color: egui::Color32,
+    val_size: f32,
+    unit_size: f32,
+}
 
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(val_str)
-                    .color(egui::Color32::WHITE)
-                    .size(42.0),
+/// Renders a single metric block inside a fixed, clipped rectangle so digits never push neighbors.
+fn render_metric_cell(ui: &mut egui::Ui, rect: egui::Rect, spec: &MetricCellSpec<'_>) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ui.vertical(|ui| {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(spec.title)
+                        .color(spec.title_color)
+                        .size(10.0)
+                        .strong(),
+                )
+                .truncate(),
             );
-            ui.label(
-                egui::RichText::new(unit)
-                    .color(egui::Color32::from_gray(100))
-                    .size(16.0),
-            );
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&spec.val_str)
+                            .color(spec.value_color)
+                            .monospace()
+                            .strong()
+                            .size(spec.val_size),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(spec.unit)
+                            .color(egui::Color32::from_gray(120))
+                            .monospace()
+                            .size(spec.unit_size),
+                    )
+                    .truncate(),
+                );
+            });
+
+            if !spec.sub_text.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&spec.sub_text)
+                            .color(egui::Color32::from_gray(100))
+                            .monospace()
+                            .size(10.0),
+                    )
+                    .truncate(),
+                );
+            }
+            if !spec.sub_text_2.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&spec.sub_text_2)
+                            .color(egui::Color32::from_gray(85))
+                            .monospace()
+                            .size(10.0),
+                    )
+                    .truncate(),
+                );
+            }
         });
-
-        if !sub_text.is_empty() {
-            ui.label(
-                egui::RichText::new(sub_text)
-                    .color(egui::Color32::from_gray(70))
-                    .size(10.0),
-            );
-        } else {
-            ui.label(egui::RichText::new(" ").size(10.0));
-        }
-
-        if !sub_text_2.is_empty() {
-            ui.label(
-                egui::RichText::new(sub_text_2)
-                    .color(egui::Color32::from_gray(70))
-                    .size(10.0),
-            );
-        } else {
-            ui.label(egui::RichText::new(" ").size(10.0));
-        }
-        ui.add_space(6.0);
     });
 }
 
-// Helper for the small footer stats
-fn render_mini_stat(ui: &mut egui::Ui, title: &str, val_str: String) {
-    ui.vertical(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .color(egui::Color32::from_gray(90))
-                .size(9.0),
-        );
-        ui.label(
-            egui::RichText::new(val_str)
-                .color(egui::Color32::LIGHT_GRAY)
-                .size(14.0)
-                .strong(),
-        );
+/// Renders one channel column (`BATT / CBANK` or `FUEL CELL`) inside a fixed `col_rect`
+/// with pixel-aligned 2x3 metric cells so the center divider can never shift.
+#[allow(clippy::too_many_arguments)]
+fn render_channel_column(
+    ui: &mut egui::Ui,
+    col_rect: egui::Rect,
+    title: &str,
+    accent_color: egui::Color32,
+    state_label: &str,
+    state_color: egui::Color32,
+    ch: ChannelData,
+    v_mm: (f64, f64),
+    i_mm: (f64, f64),
+    p_mm: (f64, f64),
+    mode: DisplayPrecisionMode,
+    cfg: &AppConfig,
+    is_batt: bool,
+    cell_width: f32,
+    col_gap: f32,
+    header_h: f32,
+    row1_h: f32,
+    row2_h: f32,
+    row_gap: f32,
+    primary_val_size: f32,
+    secondary_val_size: f32,
+    unit_size_primary: f32,
+    unit_size_secondary: f32,
+) {
+    let header_rect = egui::Rect::from_min_size(col_rect.min, egui::vec2(col_rect.width(), header_h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+        ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("●").color(accent_color));
+            ui.label(
+                egui::RichText::new(title)
+                    .color(egui::Color32::WHITE)
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("● {}", state_label))
+                            .color(state_color)
+                            .size(11.0)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+            });
+        });
     });
+
+    let v_color = if is_batt {
+        egui::Color32::WHITE
+    } else {
+        display::fc_voltage_color(ch.v, cfg)
+    };
+    let i_color = if is_batt {
+        display::batt_current_color(ch.i, cfg)
+    } else {
+        egui::Color32::WHITE
+    };
+    let t_color = if is_batt {
+        display::batt_temp_color(ch.t, cfg)
+    } else {
+        egui::Color32::WHITE
+    };
+
+    let (e_str, e_unit) = display::format_energy(ch.e, mode);
+    let (ah_str, ah_unit) = display::format_capacity(ch.ah, mode);
+
+    let row1_cells = [
+        MetricCellSpec {
+            title: "NAPĚTÍ",
+            val_str: display::format_voltage(ch.v, mode),
+            unit: "V",
+            sub_text: display::format_min_max(v_mm.0, v_mm.1, mode),
+            sub_text_2: format!("SHUNT {:.0} mV", ch.sv_mv),
+            title_color: accent_color,
+            value_color: v_color,
+            val_size: primary_val_size,
+            unit_size: unit_size_primary,
+        },
+        MetricCellSpec {
+            title: "PROUD",
+            val_str: display::format_current(ch.i, mode),
+            unit: "A",
+            sub_text: display::format_min_max(i_mm.0, i_mm.1, mode),
+            sub_text_2: String::new(),
+            title_color: accent_color,
+            value_color: i_color,
+            val_size: primary_val_size,
+            unit_size: unit_size_primary,
+        },
+        MetricCellSpec {
+            title: "VÝKON",
+            val_str: display::format_power(ch.p, mode),
+            unit: "W",
+            sub_text: display::format_min_max(p_mm.0, p_mm.1, mode),
+            sub_text_2: String::new(),
+            title_color: accent_color,
+            value_color: egui::Color32::WHITE,
+            val_size: primary_val_size,
+            unit_size: unit_size_primary,
+        },
+    ];
+
+    let row2_cells = [
+        MetricCellSpec {
+            title: "TEPLOTA",
+            val_str: display::format_temp(ch.t),
+            unit: "°C",
+            sub_text: "INA228 DIE".to_string(),
+            sub_text_2: String::new(),
+            title_color: accent_color,
+            value_color: t_color,
+            val_size: secondary_val_size,
+            unit_size: unit_size_secondary,
+        },
+        MetricCellSpec {
+            title: "ENERGIE",
+            val_str: e_str,
+            unit: e_unit,
+            sub_text: String::new(),
+            sub_text_2: String::new(),
+            title_color: accent_color,
+            value_color: egui::Color32::WHITE,
+            val_size: secondary_val_size,
+            unit_size: unit_size_secondary,
+        },
+        MetricCellSpec {
+            title: "KAPACITA",
+            val_str: ah_str,
+            unit: ah_unit,
+            sub_text: String::new(),
+            sub_text_2: String::new(),
+            title_color: accent_color,
+            value_color: egui::Color32::WHITE,
+            val_size: secondary_val_size,
+            unit_size: unit_size_secondary,
+        },
+    ];
+
+    let row1_y = col_rect.min.y + header_h + 6.0;
+    let row2_y = row1_y + row1_h + row_gap;
+
+    for (idx, spec) in row1_cells.iter().enumerate() {
+        let x = col_rect.min.x + (idx as f32) * (cell_width + col_gap);
+        let cell_rect = egui::Rect::from_min_size(egui::pos2(x, row1_y), egui::vec2(cell_width, row1_h));
+        render_metric_cell(ui, cell_rect, spec);
+    }
+
+    for (idx, spec) in row2_cells.iter().enumerate() {
+        let x = col_rect.min.x + (idx as f32) * (cell_width + col_gap);
+        let cell_rect = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(cell_width, row2_h));
+        render_metric_cell(ui, cell_rect, spec);
+    }
+}
+
+// Helper for the small footer stats in a fixed-width slot so footer items never jitter
+fn render_mini_stat(ui: &mut egui::Ui, title: &str, val_str: String) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(105.0, 32.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .color(egui::Color32::from_gray(95))
+                        .size(9.0),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(val_str)
+                        .color(egui::Color32::LIGHT_GRAY)
+                        .monospace()
+                        .size(14.0)
+                        .strong(),
+                )
+                .truncate(),
+            );
+        },
+    );
 }
 
 /// Checks whether the user has manually zoomed or panned the history chart.
@@ -200,6 +396,22 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                 app.open_report_modal();
             }
 
+            let mode_color = match app.precision_mode {
+                DisplayPrecisionMode::Race => egui::Color32::from_rgb(0, 220, 180),
+                DisplayPrecisionMode::Detail => egui::Color32::from_rgb(255, 205, 50),
+            };
+            if ui
+                .button(
+                    egui::RichText::new(format!("{} (M)", app.precision_mode.label()))
+                        .color(mode_color)
+                        .strong(),
+                )
+                .on_hover_text("Přepnout přesnost zobrazení: RACE (0.01) / DETAIL (0.001) [Klávesa M]")
+                .clicked()
+            {
+                app.toggle_precision_mode();
+            }
+
             ui.add_space(15.0);
             let (status_text, status_color) = app.connection_state.status_text();
             ui.label(egui::RichText::new(status_text).color(status_color).size(12.0).strong());
@@ -227,7 +439,7 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new("[1-4 Grafy | Space Pauza | R Recenter | P Report | C Spojení | D Demo]").color(egui::Color32::from_gray(80)).size(10.0));
+                ui.label(egui::RichText::new("[1-4 Grafy | Space Pauza | R Recenter | M Přesnost | P Report | C Spojení | D Demo]").color(egui::Color32::from_gray(80)).size(10.0));
             });
         });
     });
@@ -354,34 +566,46 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                         .data_manager
                         .compute_fc_current_avg(app.config.sma_window);
 
-                    render_mini_stat(ui, "FC AVG V", format!("{:.2} V", fc_v_avg));
-                    ui.add_space(30.0);
-                    render_mini_stat(ui, "FC AVG I", format!("{:.2} A", fc_i_avg));
-                    ui.add_space(30.0);
-                    render_mini_stat(ui, "BATT AVG V", format!("{:.2} V", batt_v_avg));
-                    ui.add_space(30.0);
-                    render_mini_stat(ui, "BATT AVG I", format!("{:.2} A", batt_i_avg));
-                    ui.add_space(30.0);
-                    render_mini_stat(ui, "FC TOTAL E", format!("{:.1} J", sample.fc.e));
-                    ui.add_space(30.0);
-                    render_mini_stat(ui, "BATT TOTAL E", format!("{:.1} J", sample.batt.e));
+                    let (fc_e_str, fc_e_unit) = display::format_energy(sample.fc.e, app.precision_mode);
+                    let (batt_e_str, batt_e_unit) = display::format_energy(sample.batt.e, app.precision_mode);
+
+                    render_mini_stat(ui, "FC AVG V", format!("{} V", display::format_voltage(fc_v_avg, app.precision_mode)));
+                    ui.add_space(16.0);
+                    render_mini_stat(ui, "FC AVG I", format!("{} A", display::format_current(fc_i_avg, app.precision_mode)));
+                    ui.add_space(16.0);
+                    render_mini_stat(ui, "BATT AVG V", format!("{} V", display::format_voltage(batt_v_avg, app.precision_mode)));
+                    ui.add_space(16.0);
+                    render_mini_stat(ui, "BATT AVG I", format!("{} A", display::format_current(batt_i_avg, app.precision_mode)));
+                    ui.add_space(16.0);
+                    render_mini_stat(ui, "FC TOTAL E", format!("{} {}", fc_e_str, fc_e_unit));
+                    ui.add_space(16.0);
+                    render_mini_stat(ui, "BATT TOTAL E", format!("{} {}", batt_e_str, batt_e_unit));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let total_p = sample.batt.p + sample.fc.p;
-                        let fc_ratio = if total_p > 0.0 {
-                            (sample.fc.p / total_p).clamp(0.0, 1.0)
+                        let pos_fc = sample.fc.p.max(0.0);
+                        let pos_batt = sample.batt.p.max(0.0);
+                        let pos_total = pos_fc + pos_batt;
+                        let fc_ratio = if pos_total > 0.001 {
+                            (pos_fc / pos_total).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
 
                         let progress = egui::ProgressBar::new(fc_ratio as f32)
-                            .text(format!("{:.1}W", sample.batt.p))
+                            .text(
+                                egui::RichText::new(format!(
+                                    "FC {:>3.0}% | BATT {:+.1} W",
+                                    fc_ratio * 100.0,
+                                    sample.batt.p
+                                ))
+                                .monospace(),
+                            )
                             .fill(egui::Color32::from_rgb(50, 100, 150))
-                            .desired_width(200.0);
+                            .desired_width(210.0);
                         ui.add(progress);
                         ui.label(
-                            egui::RichText::new("POWER MIX (SIGNED)")
-                                .color(egui::Color32::from_gray(80))
+                            egui::RichText::new("POWER MIX")
+                                .color(egui::Color32::from_gray(90))
                                 .size(10.0),
                         );
                     });
@@ -400,7 +624,10 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                 .fill(egui::Color32::from_rgb(15, 15, 15))
                 .inner_margin(12.0),
         )
-        .exact_width(240.0)
+        .resizable(true)
+        .default_width(240.0)
+        .min_width(180.0)
+        .max_width(480.0)
         .show(ctx, |ui| {
             ui.label(
                 egui::RichText::new("STAV SYSTÉMU")
@@ -479,112 +706,170 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
 
     // 5. Central Data Dashboard
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 10, 10)).inner_margin(12.0)).show(ctx, |ui| {
-        if let Some(sample) = &app.latest_sample {
-            let bg_frame = egui::Frame::NONE.fill(egui::Color32::from_rgb(15, 15, 15)).corner_radius(4.0).inner_margin(12.0);
+        if let Some(display_sample) = app
+            .display_state
+            .active_sample(app.latest_sample.as_ref(), app.precision_mode)
+        {
+            let batt_ch = display_sample.batt;
+            let fc_ch = display_sample.fc;
+            let aux_flags = app.latest_aux.map(|a| a.flags);
+            let mode = app.precision_mode;
+
+            let batt_v_mm = app.data_manager.batt_v_min_max();
+            let batt_i_mm = app.data_manager.batt_i_min_max();
+            let batt_p_mm = app.data_manager.batt_p_min_max();
+            let fc_v_mm = app.data_manager.fc_v_min_max();
+            let fc_i_mm = app.data_manager.fc_i_min_max();
+            let fc_p_mm = app.data_manager.fc_p_min_max();
+
+            let bg_frame = egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(15, 15, 15))
+                .corner_radius(4.0)
+                .inner_margin(12.0);
 
             bg_frame.show(ui, |ui| {
-                let total_width = ui.available_width();
-                let col_width = (total_width - 30.0) / 2.0;
+                let total_width = ui.available_width().max(320.0);
+                let divider_width = 16.0_f32;
+                let half_width = ((total_width - divider_width) * 0.5).floor().max(150.0);
+                let col_gap = 8.0_f32;
+                let cell_width = ((half_width - 2.0 * col_gap) / 3.0).max(48.0);
 
-                ui.horizontal_top(|ui| {
-                    let batt_color = egui::Color32::from_rgb(60, 180, 220);
-                    let fc_color = egui::Color32::from_rgb(220, 60, 60);
+                let primary_val_size = (cell_width / 4.8).clamp(18.0, 34.0);
+                let secondary_val_size = (cell_width / 5.5).clamp(16.0, 26.0);
+                let unit_size_primary = (primary_val_size * 0.42).clamp(10.0, 14.0);
+                let unit_size_secondary = (secondary_val_size * 0.48).clamp(10.0, 13.0);
 
-                    // LEFT COLUMN: BATT / CBANK
-                    let batt_resp = ui.allocate_ui_with_layout(egui::vec2(col_width, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("●").color(batt_color));
-                            ui.label(egui::RichText::new("BATT / CBANK").color(egui::Color32::WHITE).size(16.0).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (state, color) = if sample.batt.i > 0.5 { ("VYBIJENI", egui::Color32::from_rgb(220, 180, 50)) }
-                                else if sample.batt.i < -0.2 { ("NABIJENI", egui::Color32::from_rgb(80, 200, 120)) }
-                                else { ("IDLE", egui::Color32::from_gray(100)) };
-                                ui.label(egui::RichText::new(format!("● {}", state)).color(color).size(11.0).strong());
-                            });
-                        });
-                        ui.add_space(10.0);
+                let header_h = 24.0_f32;
+                let row1_h = primary_val_size + 46.0;
+                let row2_h = secondary_val_size + 32.0;
+                let row_gap = 8.0_f32;
+                let card_height = header_h + 6.0 + row1_h + row_gap + row2_h;
 
-                        let (v_min, v_max) = app.data_manager.batt_v_min_max();
-                        let (i_min, i_max) = app.data_manager.batt_i_min_max();
-                        let (p_min, p_max) = app.data_manager.batt_p_min_max();
+                let (card_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_width, card_height), egui::Sense::hover());
 
-                        egui::Grid::new("batt_grid_1").min_col_width(col_width / 3.0 - 10.0).show(ui, |ui| {
-                            render_metric(ui, "NAPETI", &format!("{:.3}", sample.batt.v), "V", &format!("MIN {:.3}  MAX {:.3}", v_min, v_max), &format!("SV_MV {:.0}", sample.batt.sv_mv), batt_color);
-                            render_metric(ui, "PROUD", &format!("{:.3}", sample.batt.i), "A", &format!("MIN {:.3}  MAX {:.3}", i_min, i_max), "", batt_color);
-                            render_metric(ui, "VYKON", &format!("{:.3}", sample.batt.p), "W", &format!("MIN {:.3}  MAX {:.3}", p_min, p_max), "", batt_color);
-                        });
-                        ui.add_space(15.0);
-                        egui::Grid::new("batt_grid_2").min_col_width(col_width / 3.0 - 10.0).show(ui, |ui| {
-                            render_metric(ui, "TEPLOTA", &format!("{:.1}", sample.batt.t), "C", "INA228 INTERNAL", "", batt_color);
-                            render_metric(ui, "ENERGIE", &format!("{:.2}", sample.batt.e), "J", "", "", batt_color);
-                            render_metric(ui, "KAPACITA", &format!("{:.4}", sample.batt.ah), "Ah", "", "", batt_color);
-                        });
-                    }).response;
+                let left_rect = egui::Rect::from_min_size(
+                    card_rect.min,
+                    egui::vec2(half_width, card_height),
+                );
+                let divider_rect = egui::Rect::from_min_size(
+                    egui::pos2(left_rect.max.x, card_rect.min.y),
+                    egui::vec2(divider_width, card_height),
+                );
+                let right_rect = egui::Rect::from_min_size(
+                    egui::pos2(divider_rect.max.x, card_rect.min.y),
+                    egui::vec2(half_width, card_height),
+                );
 
-                    // CUSTOM DUAL-COLORED SEPARATOR
-                    let (line_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, batt_resp.rect.height()), egui::Sense::hover());
+                let batt_color = egui::Color32::from_rgb(60, 180, 220);
+                let fc_color = egui::Color32::from_rgb(220, 60, 60);
 
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(egui::pos2(line_rect.min.x + 1.0, line_rect.min.y), egui::vec2(2.0, line_rect.height())),
-                        0.0,
-                        batt_color,
-                    );
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(egui::pos2(line_rect.min.x + 5.0, line_rect.min.y), egui::vec2(2.0, line_rect.height())),
-                        0.0,
-                        fc_color,
-                    );
+                // Fixed dual-colored middle bar painted at exact geometric center
+                let div_cx = divider_rect.center().x;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(div_cx - 3.0, divider_rect.min.y),
+                        egui::vec2(2.0, divider_rect.height()),
+                    ),
+                    0.0,
+                    batt_color,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(div_cx + 1.0, divider_rect.min.y),
+                        egui::vec2(2.0, divider_rect.height()),
+                    ),
+                    0.0,
+                    fc_color,
+                );
 
-                    // RIGHT COLUMN: FUEL CELL
-                    ui.allocate_ui_with_layout(egui::vec2(col_width, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("●").color(fc_color));
-                            ui.label(egui::RichText::new("FUEL CELL").color(egui::Color32::WHITE).size(16.0).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let mut state = "IDLE";
-                                let mut color = egui::Color32::from_gray(100);
-                                if let Some(aux) = &app.latest_aux {
-                                    if (aux.flags & 0x01) != 0 { state = "SHORT (ZKRACOVANI)"; color = fc_color; }
-                                    else if (aux.flags & 0x02) != 0 { state = "PURGE (ODVOD)"; color = egui::Color32::from_rgb(80, 180, 220); }
-                                }
-                                ui.label(egui::RichText::new(format!("● {}", state)).color(color).size(11.0).strong());
-                            });
-                        });
-                        ui.add_space(10.0);
+                let (batt_state, batt_state_color) = if batt_ch.i > 0.5 {
+                    ("VYBÍJENÍ", egui::Color32::from_rgb(220, 180, 50))
+                } else if batt_ch.i < -0.2 {
+                    ("NABÍJENÍ", egui::Color32::from_rgb(80, 200, 120))
+                } else {
+                    ("IDLE", egui::Color32::from_gray(100))
+                };
 
-                        let (v_min, v_max) = app.data_manager.fc_v_min_max();
-                        let (i_min, i_max) = app.data_manager.fc_i_min_max();
-                        let (p_min, p_max) = app.data_manager.fc_p_min_max();
+                render_channel_column(
+                    ui,
+                    left_rect,
+                    "BATT / CBANK",
+                    batt_color,
+                    batt_state,
+                    batt_state_color,
+                    batt_ch,
+                    batt_v_mm,
+                    batt_i_mm,
+                    batt_p_mm,
+                    mode,
+                    &app.config,
+                    true,
+                    cell_width,
+                    col_gap,
+                    header_h,
+                    row1_h,
+                    row2_h,
+                    row_gap,
+                    primary_val_size,
+                    secondary_val_size,
+                    unit_size_primary,
+                    unit_size_secondary,
+                );
 
-                        egui::Grid::new("fc_grid_1").min_col_width(col_width / 3.0 - 10.0).show(ui, |ui| {
-                            render_metric(ui, "NAPETI", &format!("{:.3}", sample.fc.v), "V", &format!("MIN {:.3}  MAX {:.3}", v_min, v_max), &format!("SV_MV {:.0}", sample.fc.sv_mv), fc_color);
-                            render_metric(ui, "PROUD", &format!("{:.3}", sample.fc.i), "A", &format!("MIN {:.3}  MAX {:.3}", i_min, i_max), "", fc_color);
-                            render_metric(ui, "VYKON", &format!("{:.3}", sample.fc.p), "W", &format!("MIN {:.3}  MAX {:.3}", p_min, p_max), "", fc_color);
-                        });
-                        ui.add_space(15.0);
-                        egui::Grid::new("fc_grid_2").min_col_width(col_width / 3.0 - 10.0).show(ui, |ui| {
-                            render_metric(ui, "TEPLOTA", &format!("{:.1}", sample.fc.t), "C", "INA228 INTERNAL", "", fc_color);
-                            render_metric(ui, "ENERGIE", &format!("{:.2}", sample.fc.e), "J", "", "", fc_color);
-                            render_metric(ui, "KAPACITA", &format!("{:.4}", sample.fc.ah), "Ah", "", "", fc_color);
-                        });
-                    });
-                });
+                let mut fc_state = "IDLE";
+                let mut fc_state_color = egui::Color32::from_gray(100);
+                if let Some(flags) = aux_flags {
+                    if (flags & 0x01) != 0 {
+                        fc_state = "SHORT (ZKRACOVÁNÍ)";
+                        fc_state_color = fc_color;
+                    } else if (flags & 0x02) != 0 {
+                        fc_state = "PURGE (ODVOD)";
+                        fc_state_color = egui::Color32::from_rgb(80, 180, 220);
+                    }
+                }
+
+                render_channel_column(
+                    ui,
+                    right_rect,
+                    "FUEL CELL",
+                    fc_color,
+                    fc_state,
+                    fc_state_color,
+                    fc_ch,
+                    fc_v_mm,
+                    fc_i_mm,
+                    fc_p_mm,
+                    mode,
+                    &app.config,
+                    false,
+                    cell_width,
+                    col_gap,
+                    header_h,
+                    row1_h,
+                    row2_h,
+                    row_gap,
+                    primary_val_size,
+                    secondary_val_size,
+                    unit_size_primary,
+                    unit_size_secondary,
+                );
             });
 
-            ui.add_space(15.0);
+            ui.add_space(12.0);
 
             // AUX Temperatures Row
             if let Some(aux) = &app.latest_aux {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("TEMP CIDLO 1").color(egui::Color32::from_rgb(100, 180, 160)).size(10.0).strong());
-                    ui.label(egui::RichText::new(format!("{:.1} C", aux.temperature_c[0])).color(egui::Color32::LIGHT_GRAY).size(12.0));
-                    ui.add_space(30.0);
-                    ui.label(egui::RichText::new("TEMP CIDLO 2").color(egui::Color32::from_rgb(100, 180, 160)).size(10.0).strong());
-                    ui.label(egui::RichText::new(format!("{:.1} C", aux.temperature_c[1])).color(egui::Color32::LIGHT_GRAY).size(12.0));
+                    ui.label(egui::RichText::new("TEMP ČIDLO 1").color(egui::Color32::from_rgb(100, 180, 160)).size(10.0).strong());
+                    ui.label(egui::RichText::new(format!("{} °C", display::format_temp(aux.temperature_c[0]))).color(egui::Color32::LIGHT_GRAY).monospace().size(12.0));
+                    ui.add_space(24.0);
+                    ui.label(egui::RichText::new("TEMP ČIDLO 2").color(egui::Color32::from_rgb(100, 180, 160)).size(10.0).strong());
+                    ui.label(egui::RichText::new(format!("{} °C", display::format_temp(aux.temperature_c[1]))).color(egui::Color32::LIGHT_GRAY).monospace().size(12.0));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{:.1} C", aux.max_temperature_c)).color(egui::Color32::LIGHT_GRAY).size(12.0));
-                        ui.label(egui::RichText::new("MAX TEMP").color(egui::Color32::from_gray(90)).size(10.0));
+                        ui.label(egui::RichText::new(format!("{} °C", display::format_temp(aux.max_temperature_c))).color(egui::Color32::LIGHT_GRAY).monospace().size(12.0));
+                        ui.label(egui::RichText::new("MAX TEPLOTA").color(egui::Color32::from_gray(90)).size(10.0));
                     });
                 });
                 ui.add_space(5.0);
@@ -592,6 +877,8 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
             }
 
             ui.add_space(10.0);
+
+            let is_zoomed = is_chart_zoomed(ctx, app.recenter_chart);
 
             // Chart Navigation, Window & Zoom Toolbar
             ui.horizontal(|ui| {
@@ -633,8 +920,6 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.add_space(10.0);
 
-                let is_zoomed = is_chart_zoomed(ctx, app.recenter_chart);
-
                 if is_zoomed {
                     ui.label(egui::RichText::new("ZOOM").color(egui::Color32::from_rgb(255, 200, 50)).size(11.0).strong());
                 } else {
@@ -670,11 +955,9 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
             });
             ui.add_space(5.0);
 
-            // Extract data
+            // Extract data (reusing single is_zoomed check; light stride decimation only above 2000 points)
             let history = app.data_manager.history();
             let times = app.data_manager.time_labels();
-
-            let is_zoomed = is_chart_zoomed(ctx, app.recenter_chart);
 
             let start_idx = if is_zoomed {
                 0
@@ -684,10 +967,13 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                 times.partition_point(|&t| t < time_threshold)
             };
 
-            let mut batt_points = Vec::with_capacity(times.len().saturating_sub(start_idx));
-            let mut fc_points = Vec::with_capacity(times.len().saturating_sub(start_idx));
+            let point_count = times.len().saturating_sub(start_idx);
+            let stride = (point_count / 2000).max(1);
+            let cap = point_count.div_ceil(stride);
+            let mut batt_points = Vec::with_capacity(cap);
+            let mut fc_points = Vec::with_capacity(cap);
 
-            for i in start_idx..times.len() {
+            for i in (start_idx..times.len()).step_by(stride) {
                 let t = times[i];
                 let s = &history[i];
 

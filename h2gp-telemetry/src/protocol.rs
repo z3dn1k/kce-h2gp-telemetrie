@@ -22,6 +22,12 @@ pub const TELEMETRY_MAGIC: u16 = 0x3248;
 /// Expected payload size in bytes for the main telemetry channel packet.
 pub const TELEMETRY_PACKET_SIZE: usize = 88;
 
+/// Protocol packet kind identifier for minimal compact ESP32 telemetry frames.
+pub const TELEMETRY_KIND_COMPACT: u8 = 2;
+
+/// Compact payload size in bytes (12 B): batt (V_mV, I_mA, T_d10) + fc (V_mV, I_mA, T_d10).
+pub const TELEMETRY_COMPACT_PACKET_SIZE: usize = 12;
+
 /// Protocol packet kind identifier for auxiliary sensor messages.
 pub const TELEMETRY_KIND_AUX: u8 = 42;
 
@@ -135,7 +141,18 @@ pub fn decode_ina_channel(input: &[u8]) -> ChannelData {
 
     let v = (bus_voltage_raw as f64) * INA_BUS_VOLT_LSB;
     let i = (current_raw as f64) * INA_CURRENT_LSB_A;
-    let p = (power_raw as f64) * INA_POWER_LSB_W;
+    // Derive instantaneous power on PC when the MCU omits the power register, and preserve
+    // negative power sign during regenerative braking.
+    let p = if power_raw == 0 && bus_voltage_raw != 0 && current_raw != 0 {
+        v * i
+    } else {
+        let p_mag = (power_raw as f64) * INA_POWER_LSB_W;
+        if current_raw < 0 {
+            -p_mag
+        } else {
+            p_mag
+        }
+    };
     let t = (die_temp_raw as f64) * INA_TEMP_LSB_C;
     let e = (energy_raw as f64) * INA_ENERGY_LSB_J;
     let c = (charge_raw as f64) * INA_CURRENT_LSB_A;
@@ -150,6 +167,105 @@ pub fn decode_ina_channel(input: &[u8]) -> ChannelData {
         e,
         ah,
         t,
+    }
+}
+
+/// Decodes a minimal 12-byte compact ESP32 telemetry payload (`kind = 2`).
+///
+/// Layout (Little Endian):
+/// - `0..2`: `batt_v_mv` (`u16`, millivolts)
+/// - `2..4`: `batt_i_ma` (`i16`, milliamperes)
+/// - `4..6`: `batt_t_d10` (`i16`, tenths of °C; `i16::MIN` = `-127.0` disconnected)
+/// - `6..8`: `fc_v_mv` (`u16`, millivolts)
+/// - `8..10`: `fc_i_ma` (`i16`, milliamperes)
+/// - `10..12`: `fc_t_d10` (`i16`, tenths of °C; `i16::MIN` = `-127.0` disconnected)
+///
+/// Instantaneous power `P = V * I` is computed on the PC; cumulative energy (`e`) and
+/// charge (`ah`) are integrated by [`PcChannelIntegrator`].
+pub fn decode_compact_channels(input: &[u8]) -> Option<(ChannelData, ChannelData)> {
+    if input.len() < TELEMETRY_COMPACT_PACKET_SIZE {
+        return None;
+    }
+
+    let decode_half = |slice: &[u8]| -> ChannelData {
+        let v_mv = u16::from_le_bytes(slice[0..2].try_into().unwrap_or([0; 2]));
+        let i_ma = i16::from_le_bytes(slice[2..4].try_into().unwrap_or([0; 2]));
+        let t_d10 = i16::from_le_bytes(slice[4..6].try_into().unwrap_or([0; 2]));
+
+        let v = f64::from(v_mv) / 1000.0;
+        let i = f64::from(i_ma) / 1000.0;
+        let t = if t_d10 == i16::MIN {
+            -127.0
+        } else {
+            f64::from(t_d10) / 10.0
+        };
+        let p = v * i;
+
+        ChannelData {
+            v,
+            sv_mv: 0.0,
+            i,
+            p,
+            e: 0.0,
+            ah: 0.0,
+            t,
+        }
+    };
+
+    Some((decode_half(&input[0..6]), decode_half(&input[6..12])))
+}
+
+/// Integrates cumulative Energy (J) and Charge (Ah) on the PC when using compact packets
+/// or MCU firmware that omits the 40-bit INA228 energy/charge registers.
+#[derive(Debug, Default, Clone)]
+pub struct PcChannelIntegrator {
+    last_timestamp_ms: Option<u32>,
+    batt_e_j: f64,
+    batt_ah: f64,
+    fc_e_j: f64,
+    fc_ah: f64,
+}
+
+impl PcChannelIntegrator {
+    /// Resets accumulated energy and charge counters to zero.
+    pub fn reset(&mut self) {
+        self.last_timestamp_ms = None;
+        self.batt_e_j = 0.0;
+        self.batt_ah = 0.0;
+        self.fc_e_j = 0.0;
+        self.fc_ah = 0.0;
+    }
+
+    /// Updates `sample.batt.e/ah` and `sample.fc.e/ah` in O(1) time when `force_integrate`
+    /// is true (compact frames) or when the MCU left both registers at zero.
+    pub fn integrate(&mut self, sample: &mut TelemetrySample, force_integrate: bool) {
+        if !sample.has_channel_data {
+            return;
+        }
+
+        let dt_s = match self.last_timestamp_ms {
+            Some(prev) if sample.timestamp_ms < prev => {
+                self.reset();
+                0.0
+            }
+            Some(prev) => (f64::from(sample.timestamp_ms - prev) / 1000.0).clamp(0.0, 2.0),
+            None => 0.0,
+        };
+        self.last_timestamp_ms = Some(sample.timestamp_ms);
+
+        if force_integrate || (sample.batt.e == 0.0 && sample.batt.ah == 0.0) {
+            self.batt_e_j = (self.batt_e_j + sample.batt.p * dt_s).max(0.0);
+            self.batt_ah += (sample.batt.i * dt_s) / 3600.0;
+            sample.batt.e = self.batt_e_j;
+            sample.batt.ah = self.batt_ah;
+        }
+
+        if force_integrate || (sample.fc.e == 0.0 && sample.fc.ah == 0.0) {
+            self.fc_e_j = (self.fc_e_j + sample.fc.p * dt_s).max(0.0);
+            self.fc_ah += (sample.fc.i * dt_s) / 3600.0;
+            sample.fc.e = self.fc_e_j;
+            sample.fc.ah = self.fc_ah;
+        }
     }
 }
 
@@ -384,5 +500,85 @@ mod tests {
         input[2] = 0x01;
         let result = decode_rev3_aux(&input);
         assert!((result.temperature_c[0] - 25.0).abs() < 1e-6);
+    }
+
+    // ── PC-side derivation & compact ESP32 frames ───────────────────
+
+    #[test]
+    fn decode_channel_derives_power_when_power_register_omitted() {
+        let mut input = [0u8; 28];
+        // 12.0 V => raw = 61440 (0x0000F000)
+        input[4..8].copy_from_slice(&61440u32.to_le_bytes());
+        // 2.0 A => raw = 32768 (0x8000), shifted << 4 = 0x00080000
+        input[10..14].copy_from_slice(&(32768u32 << 4).to_le_bytes());
+        // power_raw bytes 14..18 remain 0
+        let ch = decode_ina_channel(&input);
+        assert!((ch.v - 12.0).abs() < 1e-6);
+        assert!((ch.i - 2.0).abs() < 1e-6);
+        assert!((ch.p - 24.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decode_compact_channels_valid_and_regen() {
+        assert!(decode_compact_channels(&[0u8; 11]).is_none());
+
+        let mut payload = [0u8; 12];
+        // batt: 12.240 V, -1.500 A (regen), 28.5 C
+        payload[0..2].copy_from_slice(&12240u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&(-1500i16).to_le_bytes());
+        payload[4..6].copy_from_slice(&285i16.to_le_bytes());
+        // fc: 13.160 V, 2.100 A, disconnected temp sentinel
+        payload[6..8].copy_from_slice(&13160u16.to_le_bytes());
+        payload[8..10].copy_from_slice(&2100i16.to_le_bytes());
+        payload[10..12].copy_from_slice(&i16::MIN.to_le_bytes());
+
+        let (batt, fc) = decode_compact_channels(&payload).expect("Valid 12B compact frame");
+        assert!((batt.v - 12.24).abs() < 1e-9);
+        assert!((batt.i - (-1.5)).abs() < 1e-9);
+        assert!((batt.p - (-18.36)).abs() < 1e-6);
+        assert!((batt.t - 28.5).abs() < 1e-9);
+
+        assert!((fc.v - 13.16).abs() < 1e-9);
+        assert!((fc.i - 2.1).abs() < 1e-9);
+        assert!((fc.p - 27.636).abs() < 1e-6);
+        assert_eq!(fc.t, -127.0);
+    }
+
+    #[test]
+    fn pc_channel_integrator_accumulates_and_resets() {
+        let mut integrator = PcChannelIntegrator::default();
+        let mut s1 = TelemetrySample {
+            timestamp_ms: 1000,
+            has_channel_data: true,
+            batt: ChannelData {
+                v: 12.0,
+                i: 3.6,
+                p: 43.2,
+                ..Default::default()
+            },
+            fc: ChannelData {
+                v: 10.0,
+                i: 1.8,
+                p: 18.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        integrator.integrate(&mut s1, true);
+        assert_eq!(s1.batt.e, 0.0);
+
+        let mut s2 = s1.clone();
+        s2.timestamp_ms = 2000; // +1.0 s
+        integrator.integrate(&mut s2, true);
+        assert!((s2.batt.e - 43.2).abs() < 1e-9);
+        assert!((s2.batt.ah - 0.001).abs() < 1e-9);
+        assert!((s2.fc.e - 18.0).abs() < 1e-9);
+
+        // Backward time jump resets accumulators
+        let mut s_reboot = s1;
+        s_reboot.timestamp_ms = 100;
+        integrator.integrate(&mut s_reboot, true);
+        assert_eq!(s_reboot.batt.e, 0.0);
+        assert_eq!(s_reboot.batt.ah, 0.0);
     }
 }

@@ -7,9 +7,9 @@
 use crate::error::TelemetryError;
 use crate::logger;
 use crate::protocol::{
-    decode_compact_channels, decode_ina_channel, decode_rev3_aux, PcChannelIntegrator,
-    TelemetrySample, TELEMETRY_COMPACT_PACKET_SIZE, TELEMETRY_KIND_AUX, TELEMETRY_KIND_COMPACT,
-    TELEMETRY_PACKET_SIZE,
+    decode_compact_channels, decode_embedded_rev3_aux, decode_ina_channel, decode_rev3_aux,
+    usb_crc16, PcChannelIntegrator, TelemetrySample, TELEMETRY_COMPACT_PACKET_SIZE,
+    TELEMETRY_KIND_AUX, TELEMETRY_KIND_COMPACT, TELEMETRY_PACKET_SIZE,
 };
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,12 +18,61 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USB_FRAME_MAGIC: [u8; 4] = [0x48, 0x32, 0x47, 0x50]; // "H2GP" in ASCII
+const USB_FRAME_VERSION: u8 = 1;
 const USB_HEADER_SIZE: usize = 10;
 const USB_KIND_MAIN_TELEMETRY: u8 = 1;
 
 /// Maximum acceptable telemetry payload size in bytes.
 /// Frames claiming a larger payload are treated as false sync matches and discarded.
 const MAX_PAYLOAD_SIZE: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UsbFrameHeader {
+    kind: u8,
+    payload_len: usize,
+    expected_crc: Option<u16>,
+}
+
+/// Parses a 10-byte `H2GP` USB frame header.
+/// Supports v1 frames (`version = 1`, `kind = byte[5]`, CRC-16 in `byte[8..10]`)
+/// as well as legacy frames (`kind` in `byte[4]`, `byte[5] == 0`, no CRC).
+fn parse_usb_frame_header(header: &[u8]) -> Option<UsbFrameHeader> {
+    if header.len() < USB_HEADER_SIZE || header[0..4] != USB_FRAME_MAGIC {
+        return None;
+    }
+
+    let payload_len = u16::from_le_bytes([header[6], header[7]]) as usize;
+    if payload_len == 0 || payload_len > MAX_PAYLOAD_SIZE {
+        return None;
+    }
+
+    let b4 = header[4];
+    let b5 = header[5];
+    let crc = u16::from_le_bytes([header[8], header[9]]);
+
+    if b4 == USB_FRAME_VERSION && b5 != 0 {
+        return Some(UsbFrameHeader {
+            kind: b5,
+            payload_len,
+            expected_crc: Some(crc),
+        });
+    }
+
+    if b5 == 0
+        && matches!(
+            b4,
+            USB_KIND_MAIN_TELEMETRY | TELEMETRY_KIND_COMPACT | TELEMETRY_KIND_AUX
+        )
+    {
+        return Some(UsbFrameHeader {
+            kind: b4,
+            payload_len,
+            expected_crc: None,
+        });
+    }
+
+    None
+}
 
 /// Scans the operating system for currently connected serial communication ports.
 ///
@@ -125,39 +174,50 @@ fn run_serial_loop(
                         break;
                     }
 
-                    let kind = buffer[4];
-                    let payload_len = u16::from_le_bytes([buffer[6], buffer[7]]) as usize;
-                    let frame_length = USB_HEADER_SIZE + payload_len;
-
-                    if payload_len > MAX_PAYLOAD_SIZE {
-                        buffer.drain(0..4); // discard false magic match and resync
+                    let Some(header) = parse_usb_frame_header(&buffer[..USB_HEADER_SIZE]) else {
+                        buffer.drain(0..4); // discard invalid header / false magic match and resync
                         continue;
-                    }
+                    };
 
+                    let frame_length = USB_HEADER_SIZE + header.payload_len;
                     if buffer.len() < frame_length {
                         break;
                     }
 
                     let payload = &buffer[USB_HEADER_SIZE..frame_length];
+                    if let Some(expected_crc) = header.expected_crc {
+                        if usb_crc16(payload) != expected_crc {
+                            buffer.drain(0..4); // corrupted payload, discard magic and resync
+                            continue;
+                        }
+                    }
 
-                    if kind == USB_KIND_MAIN_TELEMETRY && payload.len() == TELEMETRY_PACKET_SIZE {
+                    if header.kind == USB_KIND_MAIN_TELEMETRY
+                        && payload.len() == TELEMETRY_PACKET_SIZE
+                    {
                         let batt_data = decode_ina_channel(&payload[16..44]);
                         let fc_data = decode_ina_channel(&payload[44..72]);
+                        let has_embedded_aux = payload[72..88].iter().any(|&b| b != 0);
+                        let rev3_aux = if has_embedded_aux {
+                            decode_embedded_rev3_aux(&payload[72..88])
+                        } else {
+                            Default::default()
+                        };
 
                         let mut sample = TelemetrySample {
                             timestamp_ms: serial_start_time.elapsed().as_millis() as u32,
                             batt: batt_data,
                             fc: fc_data,
-                            rev3_aux: Default::default(),
+                            rev3_aux,
                             has_channel_data: true,
-                            has_rev3_aux: false,
+                            has_rev3_aux: has_embedded_aux,
                         };
 
                         integrator.integrate(&mut sample, false);
                         logger::append_to_csv(&sample, "data.csv");
                         tx.send(sample)
                             .map_err(|_| TelemetryError::ChannelDisconnected)?;
-                    } else if kind == TELEMETRY_KIND_COMPACT
+                    } else if header.kind == TELEMETRY_KIND_COMPACT
                         && payload.len() >= TELEMETRY_COMPACT_PACKET_SIZE
                     {
                         if let Some((batt_data, fc_data)) = decode_compact_channels(payload) {
@@ -175,7 +235,7 @@ fn run_serial_loop(
                             tx.send(sample)
                                 .map_err(|_| TelemetryError::ChannelDisconnected)?;
                         }
-                    } else if kind == TELEMETRY_KIND_AUX {
+                    } else if header.kind == TELEMETRY_KIND_AUX {
                         let aux_data = decode_rev3_aux(payload);
                         let sample = TelemetrySample {
                             timestamp_ms: serial_start_time.elapsed().as_millis() as u32,
@@ -235,5 +295,93 @@ mod tests {
     #[test]
     fn test_usb_frame_magic_bytes() {
         assert_eq!(&USB_FRAME_MAGIC, b"H2GP");
+    }
+
+    #[test]
+    fn parse_usb_frame_header_v1_valid() {
+        let mut hdr = [0u8; USB_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&USB_FRAME_MAGIC);
+        hdr[4] = USB_FRAME_VERSION;
+        hdr[5] = USB_KIND_MAIN_TELEMETRY;
+        hdr[6..8].copy_from_slice(&88u16.to_le_bytes());
+        hdr[8..10].copy_from_slice(&0xABCDu16.to_le_bytes());
+
+        let parsed = parse_usb_frame_header(&hdr).expect("Valid v1 header");
+        assert_eq!(parsed.kind, USB_KIND_MAIN_TELEMETRY);
+        assert_eq!(parsed.payload_len, 88);
+        assert_eq!(parsed.expected_crc, Some(0xABCD));
+    }
+
+    #[test]
+    fn parse_usb_frame_header_legacy_fallback() {
+        let mut hdr = [0u8; USB_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&USB_FRAME_MAGIC);
+        hdr[4] = USB_KIND_MAIN_TELEMETRY;
+        hdr[5] = 0;
+        hdr[6..8].copy_from_slice(&88u16.to_le_bytes());
+
+        let parsed = parse_usb_frame_header(&hdr).expect("Legacy header fallback");
+        assert_eq!(parsed.kind, USB_KIND_MAIN_TELEMETRY);
+        assert_eq!(parsed.payload_len, 88);
+        assert_eq!(parsed.expected_crc, None);
+    }
+
+    #[test]
+    fn parse_usb_frame_header_rejects_oversized_and_bad_magic() {
+        let mut bad_magic = [0u8; USB_HEADER_SIZE];
+        bad_magic[0..4].copy_from_slice(b"BAD!");
+        bad_magic[4] = USB_FRAME_VERSION;
+        bad_magic[5] = USB_KIND_MAIN_TELEMETRY;
+        bad_magic[6..8].copy_from_slice(&88u16.to_le_bytes());
+        assert!(parse_usb_frame_header(&bad_magic).is_none());
+
+        let mut oversized = [0u8; USB_HEADER_SIZE];
+        oversized[0..4].copy_from_slice(&USB_FRAME_MAGIC);
+        oversized[4] = USB_FRAME_VERSION;
+        oversized[5] = USB_KIND_MAIN_TELEMETRY;
+        oversized[6..8].copy_from_slice(&((MAX_PAYLOAD_SIZE + 1) as u16).to_le_bytes());
+        assert!(parse_usb_frame_header(&oversized).is_none());
+    }
+
+    #[test]
+    fn roundtrip_v1_frame_crc_and_embedded_aux() {
+        let mut payload = [0u8; TELEMETRY_PACKET_SIZE];
+        // BATT: 12.0 V, 3.5 A
+        payload[16 + 4..16 + 8].copy_from_slice(&61440u32.to_le_bytes());
+        payload[16 + 10..16 + 14].copy_from_slice(&57344i32.to_le_bytes());
+        // Embedded AUX at 72..88: T0 = 28.0 C (448), fan 70%, Manual, flags = 0x01 (SHORT)
+        payload[72..74].copy_from_slice(&448i16.to_le_bytes());
+        payload[74..76].copy_from_slice(&i16::MIN.to_le_bytes());
+        payload[76..78].copy_from_slice(&i16::MIN.to_le_bytes());
+        payload[78..80].copy_from_slice(&i16::MIN.to_le_bytes());
+        payload[80] = 0x01; // validMask
+        payload[81] = 1; // sensorCount
+        payload[82] = 70; // fanDuty
+        payload[83] = 1; // fanMode = Manual
+        payload[84..86].copy_from_slice(&(30 * 128i16).to_le_bytes());
+        payload[86..88].copy_from_slice(&0x0001u16.to_le_bytes());
+
+        let crc = usb_crc16(&payload);
+        let mut hdr = [0u8; USB_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&USB_FRAME_MAGIC);
+        hdr[4] = USB_FRAME_VERSION;
+        hdr[5] = USB_KIND_MAIN_TELEMETRY;
+        hdr[6..8].copy_from_slice(&(TELEMETRY_PACKET_SIZE as u16).to_le_bytes());
+        hdr[8..10].copy_from_slice(&crc.to_le_bytes());
+
+        let parsed = parse_usb_frame_header(&hdr).expect("Valid v1 header");
+        assert_eq!(parsed.expected_crc, Some(crc));
+        assert_eq!(usb_crc16(&payload), crc);
+
+        let batt = decode_ina_channel(&payload[16..44]);
+        assert!((batt.v - 12.0).abs() < 1e-6);
+        assert!((batt.i - 3.5).abs() < 1e-5);
+
+        let aux = decode_embedded_rev3_aux(&payload[72..88]);
+        assert!(aux.valid);
+        assert_eq!(aux.fan_duty_percent, 70);
+        assert_eq!(aux.fan_mode, 1);
+        assert!((aux.temperature_c[0] - 28.0).abs() < 1e-6);
+        assert_eq!(aux.flags, 0x0001);
     }
 }

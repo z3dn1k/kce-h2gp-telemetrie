@@ -526,6 +526,10 @@ impl eframe::App for TelemetryApp {
             self.health_status = highest_severity.unwrap_or(SystemHealthStatus::Nominal);
             let is_critical = matches!(highest_severity, Some(SystemHealthStatus::Critical));
 
+            if sample.has_rev3_aux {
+                self.latest_aux = Some(sample.rev3_aux);
+            }
+
             if sample.has_channel_data {
                 if !self.is_paused {
                     self.data_manager.add_data(sample.clone());
@@ -540,8 +544,6 @@ impl eframe::App for TelemetryApp {
                 self.display_state
                     .push_sample(&sample, is_critical, &self.config, Instant::now());
                 self.latest_sample = Some(sample);
-            } else if sample.has_rev3_aux {
-                self.latest_aux = Some(sample.rev3_aux);
             }
         }
 

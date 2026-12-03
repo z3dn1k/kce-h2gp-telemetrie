@@ -128,13 +128,14 @@ pub fn decode_ina_channel(input: &[u8]) -> ChannelData {
         return ChannelData::default();
     }
 
-    // Safe slice conversions replacing all .unwrap() calls
+    // Safe slice conversions replacing all .unwrap() calls.
+    // Shunt and current are encoded as 20-bit signed values (already aligned to bit 0).
     let shunt_raw =
-        sign_extend_20(u32::from_le_bytes(input[0..4].try_into().unwrap_or([0; 4])) >> 4);
+        sign_extend_20(u32::from_le_bytes(input[0..4].try_into().unwrap_or([0; 4])));
     let bus_voltage_raw = u32::from_le_bytes(input[4..8].try_into().unwrap_or([0; 4]));
     let die_temp_raw = i16::from_le_bytes(input[8..10].try_into().unwrap_or([0; 2]));
     let current_raw =
-        sign_extend_20(u32::from_le_bytes(input[10..14].try_into().unwrap_or([0; 4])) >> 4);
+        sign_extend_20(u32::from_le_bytes(input[10..14].try_into().unwrap_or([0; 4])));
     let power_raw = u32::from_le_bytes(input[14..18].try_into().unwrap_or([0; 4]));
     let energy_raw = get_u40_le(&input[18..23]);
     let charge_raw = sign_extend_40(get_u40_le(&input[23..28]));
@@ -157,7 +158,7 @@ pub fn decode_ina_channel(input: &[u8]) -> ChannelData {
     let e = (energy_raw as f64) * INA_ENERGY_LSB_J;
     let c = (charge_raw as f64) * INA_CURRENT_LSB_A;
     let ah = c / 3600.0;
-    let shunt_mv = (shunt_raw as f64) * INA_SHUNT_MV_LSB * 1000.0;
+    let shunt_mv = (shunt_raw as f64) * INA_SHUNT_MV_LSB;
 
     ChannelData {
         v,
@@ -266,6 +267,84 @@ impl PcChannelIntegrator {
             sample.fc.e = self.fc_e_j;
             sample.fc.ah = self.fc_ah;
         }
+    }
+}
+
+/// Computes CRC-16/CCITT-FALSE (`init = 0xFFFF`, `poly = 0x1021`) over the payload bytes.
+pub fn usb_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000) != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Decodes the 16-byte embedded Rev3 auxiliary block at the end of an 88-byte main packet (`payload[72..88]`).
+///
+/// Layout (Little Endian):
+/// - `0..8`: `4 x i16` external temperatures (`raw / 16.0`, `i16::MIN` = `-127.0`)
+/// - `8`: `valid_mask` (`u8`)
+/// - `9`: `sensor_count` (`u8`)
+/// - `10`: `fan_duty_percent` (`u8`)
+/// - `11`: `fan_mode` (`u8`: `0 = Auto`, `1 = Manual`, `2 = Off`)
+/// - `12..14`: `fan_control_temperature_raw128` (`i16`, `raw / 128.0`, `i16::MIN` = `-127.0`)
+/// - `14..16`: `aux_flags` (`u16`)
+pub fn decode_embedded_rev3_aux(input: &[u8]) -> Rev3AuxData {
+    if input.len() < 16 {
+        return Rev3AuxData::default();
+    }
+
+    let temperature_c = std::array::from_fn(|i| {
+        let offset = i * 2;
+        let raw = i16::from_le_bytes(input[offset..offset + 2].try_into().unwrap_or([0; 2]));
+        if raw == i16::MIN {
+            -127.0
+        } else {
+            f64::from(raw) / 16.0
+        }
+    });
+
+    let valid_mask = input[8];
+    let sensor_count = input[9];
+    let fan_duty_percent = input[10];
+    let fan_mode = input[11];
+
+    let max_temperature_c = temperature_c
+        .iter()
+        .enumerate()
+        .filter(|(idx, &temp)| {
+            let masked = valid_mask == 0 || (valid_mask & (1u8 << idx)) != 0;
+            masked && temp > -126.0
+        })
+        .map(|(_, &temp)| temp)
+        .fold(None, |acc: Option<f64>, t| Some(acc.map_or(t, |m| m.max(t))))
+        .unwrap_or(-127.0);
+
+    let fan_ctrl_raw = i16::from_le_bytes(input[12..14].try_into().unwrap_or([0; 2]));
+    let fan_control_temperature_c = if fan_ctrl_raw == i16::MIN {
+        -127.0
+    } else {
+        f64::from(fan_ctrl_raw) / 128.0
+    };
+
+    let flags = u16::from_le_bytes(input[14..16].try_into().unwrap_or([0; 2]));
+
+    Rev3AuxData {
+        valid: true,
+        sensor_count,
+        temperature_c,
+        max_temperature_c,
+        fan_duty_percent,
+        fan_control_temperature_c,
+        flags,
+        fan_mode,
     }
 }
 
@@ -509,13 +588,64 @@ mod tests {
         let mut input = [0u8; 28];
         // 12.0 V => raw = 61440 (0x0000F000)
         input[4..8].copy_from_slice(&61440u32.to_le_bytes());
-        // 2.0 A => raw = 32768 (0x8000), shifted << 4 = 0x00080000
-        input[10..14].copy_from_slice(&(32768u32 << 4).to_le_bytes());
+        // 2.0 A => raw = 32768 (0x00008000)
+        input[10..14].copy_from_slice(&32768i32.to_le_bytes());
         // power_raw bytes 14..18 remain 0
         let ch = decode_ina_channel(&input);
         assert!((ch.v - 12.0).abs() < 1e-6);
         assert!((ch.i - 2.0).abs() < 1e-6);
         assert!((ch.p - 24.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decode_channel_known_shunt_mv_and_negative_current() {
+        let mut input = [0u8; 28];
+        // shunt_raw = 3200 => 3200 * 0.0003125 mV = 1.0 mV
+        input[0..4].copy_from_slice(&3200i32.to_le_bytes());
+        // 10.0 V => raw = 51200
+        input[4..8].copy_from_slice(&51200u32.to_le_bytes());
+        // -1.0 A => raw = -16384 (20-bit two's complement or sign-extended i32)
+        input[10..14].copy_from_slice(&(-16384i32).to_le_bytes());
+        let ch = decode_ina_channel(&input);
+        assert!((ch.sv_mv - 1.0).abs() < 1e-9);
+        assert!((ch.i - (-1.0)).abs() < 1e-6);
+        assert!((ch.p - (-10.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn usb_crc16_matches_ccitt_false_standard_vector() {
+        assert_eq!(usb_crc16(b"123456789"), 0x29B1);
+    }
+
+    #[test]
+    fn decode_embedded_rev3_aux_parses_temps_fan_ctrl_and_flags() {
+        let short = decode_embedded_rev3_aux(&[0u8; 15]);
+        assert!(!short.valid);
+
+        let mut aux = [0u8; 16];
+        // T0 = 25.0 C (400), T1 = 32.5 C (520), T2 = disconnected, T3 = disconnected
+        aux[0..2].copy_from_slice(&400i16.to_le_bytes());
+        aux[2..4].copy_from_slice(&520i16.to_le_bytes());
+        aux[4..6].copy_from_slice(&i16::MIN.to_le_bytes());
+        aux[6..8].copy_from_slice(&i16::MIN.to_le_bytes());
+        aux[8] = 0b0011; // valid_mask
+        aux[9] = 2; // sensor_count
+        aux[10] = 65; // fan_duty_percent
+        aux[11] = 1; // fan_mode = Manual
+        aux[12..14].copy_from_slice(&(35 * 128i16).to_le_bytes()); // 35.0 C
+        aux[14..16].copy_from_slice(&0x0003u16.to_le_bytes()); // SHORT + PURGE
+
+        let parsed = decode_embedded_rev3_aux(&aux);
+        assert!(parsed.valid);
+        assert_eq!(parsed.sensor_count, 2);
+        assert!((parsed.temperature_c[0] - 25.0).abs() < 1e-6);
+        assert!((parsed.temperature_c[1] - 32.5).abs() < 1e-6);
+        assert_eq!(parsed.temperature_c[2], -127.0);
+        assert!((parsed.max_temperature_c - 32.5).abs() < 1e-6);
+        assert_eq!(parsed.fan_duty_percent, 65);
+        assert_eq!(parsed.fan_mode, 1);
+        assert!((parsed.fan_control_temperature_c - 35.0).abs() < 1e-6);
+        assert_eq!(parsed.flags, 0x0003);
     }
 
     #[test]

@@ -193,6 +193,7 @@ mod tests {
                 ..Default::default()
             },
             rev3_aux: Default::default(),
+            control_ack: None,
         }
     }
 
@@ -298,6 +299,7 @@ mod tests {
                 flags: 0x01, // Bit 0 = short
                 ..Default::default()
             },
+            control_ack: None,
         };
         let anoms = detect_anomalies(&sample, &cfg);
         assert_eq!(anoms.len(), 1);
@@ -335,6 +337,7 @@ mod tests {
             },
             has_channel_data: true,
             has_rev3_aux: true,
+            control_ack: None,
         };
         let anomalies = detect_anomalies(&sample, &config);
         // Should detect BOTH the overcurrent (20A > 15A) AND the FC short

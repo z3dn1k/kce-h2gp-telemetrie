@@ -165,7 +165,8 @@ fn render_channel_column(
     unit_size_primary: f32,
     unit_size_secondary: f32,
 ) {
-    let header_rect = egui::Rect::from_min_size(col_rect.min, egui::vec2(col_rect.width(), header_h));
+    let header_rect =
+        egui::Rect::from_min_size(col_rect.min, egui::vec2(col_rect.width(), header_h));
     ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
         ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
         ui.horizontal(|ui| {
@@ -286,13 +287,15 @@ fn render_channel_column(
 
     for (idx, spec) in row1_cells.iter().enumerate() {
         let x = col_rect.min.x + (idx as f32) * (cell_width + col_gap);
-        let cell_rect = egui::Rect::from_min_size(egui::pos2(x, row1_y), egui::vec2(cell_width, row1_h));
+        let cell_rect =
+            egui::Rect::from_min_size(egui::pos2(x, row1_y), egui::vec2(cell_width, row1_h));
         render_metric_cell(ui, cell_rect, spec);
     }
 
     for (idx, spec) in row2_cells.iter().enumerate() {
         let x = col_rect.min.x + (idx as f32) * (cell_width + col_gap);
-        let cell_rect = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(cell_width, row2_h));
+        let cell_rect =
+            egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(cell_width, row2_h));
         render_metric_cell(ui, cell_rect, spec);
     }
 }
@@ -537,6 +540,22 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                     }
                 }
 
+                if let Some((msg, ok, _)) = &app.control_ack_status {
+                    ui.add_space(14.0);
+                    let color = if *ok {
+                        egui::Color32::from_rgb(0, 220, 120)
+                    } else {
+                        egui::Color32::from_rgb(255, 95, 70)
+                    };
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .color(color)
+                            .size(11.0)
+                            .monospace()
+                            .strong(),
+                    );
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut app.show_diagnostics, "DIAGNOSTICS");
                 });
@@ -566,20 +585,54 @@ pub fn render_dashboard(app: &mut TelemetryApp, ctx: &egui::Context) {
                         .data_manager
                         .compute_fc_current_avg(app.config.sma_window);
 
-                    let (fc_e_str, fc_e_unit) = display::format_energy(sample.fc.e, app.precision_mode);
-                    let (batt_e_str, batt_e_unit) = display::format_energy(sample.batt.e, app.precision_mode);
+                    let (fc_e_str, fc_e_unit) =
+                        display::format_energy(sample.fc.e, app.precision_mode);
+                    let (batt_e_str, batt_e_unit) =
+                        display::format_energy(sample.batt.e, app.precision_mode);
 
-                    render_mini_stat(ui, "FC AVG V", format!("{} V", display::format_voltage(fc_v_avg, app.precision_mode)));
+                    render_mini_stat(
+                        ui,
+                        "FC AVG V",
+                        format!(
+                            "{} V",
+                            display::format_voltage(fc_v_avg, app.precision_mode)
+                        ),
+                    );
                     ui.add_space(16.0);
-                    render_mini_stat(ui, "FC AVG I", format!("{} A", display::format_current(fc_i_avg, app.precision_mode)));
+                    render_mini_stat(
+                        ui,
+                        "FC AVG I",
+                        format!(
+                            "{} A",
+                            display::format_current(fc_i_avg, app.precision_mode)
+                        ),
+                    );
                     ui.add_space(16.0);
-                    render_mini_stat(ui, "BATT AVG V", format!("{} V", display::format_voltage(batt_v_avg, app.precision_mode)));
+                    render_mini_stat(
+                        ui,
+                        "BATT AVG V",
+                        format!(
+                            "{} V",
+                            display::format_voltage(batt_v_avg, app.precision_mode)
+                        ),
+                    );
                     ui.add_space(16.0);
-                    render_mini_stat(ui, "BATT AVG I", format!("{} A", display::format_current(batt_i_avg, app.precision_mode)));
+                    render_mini_stat(
+                        ui,
+                        "BATT AVG I",
+                        format!(
+                            "{} A",
+                            display::format_current(batt_i_avg, app.precision_mode)
+                        ),
+                    );
                     ui.add_space(16.0);
                     render_mini_stat(ui, "FC TOTAL E", format!("{} {}", fc_e_str, fc_e_unit));
                     ui.add_space(16.0);
-                    render_mini_stat(ui, "BATT TOTAL E", format!("{} {}", batt_e_str, batt_e_unit));
+                    render_mini_stat(
+                        ui,
+                        "BATT TOTAL E",
+                        format!("{} {}", batt_e_str, batt_e_unit),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let pos_fc = sample.fc.p.max(0.0);

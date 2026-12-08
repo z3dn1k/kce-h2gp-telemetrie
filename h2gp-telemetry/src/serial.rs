@@ -7,9 +7,10 @@
 use crate::error::TelemetryError;
 use crate::logger;
 use crate::protocol::{
-    decode_compact_channels, decode_embedded_rev3_aux, decode_ina_channel, decode_rev3_aux,
-    usb_crc16, PcChannelIntegrator, TelemetrySample, TELEMETRY_COMPACT_PACKET_SIZE,
-    TELEMETRY_KIND_AUX, TELEMETRY_KIND_COMPACT, TELEMETRY_PACKET_SIZE,
+    decode_compact_channels, decode_control_ack, decode_embedded_rev3_aux, decode_ina_channel,
+    decode_rev3_aux, usb_crc16, PcChannelIntegrator, TelemetrySample,
+    TELEMETRY_COMPACT_PACKET_SIZE, TELEMETRY_CONTROL_ACK_SIZE, TELEMETRY_KIND_AUX,
+    TELEMETRY_KIND_COMPACT, TELEMETRY_KIND_CONTROL_ACK, TELEMETRY_PACKET_SIZE,
 };
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -211,6 +212,7 @@ fn run_serial_loop(
                             rev3_aux,
                             has_channel_data: true,
                             has_rev3_aux: has_embedded_aux,
+                            control_ack: None,
                         };
 
                         integrator.integrate(&mut sample, false);
@@ -228,6 +230,7 @@ fn run_serial_loop(
                                 rev3_aux: Default::default(),
                                 has_channel_data: true,
                                 has_rev3_aux: false,
+                                control_ack: None,
                             };
 
                             integrator.integrate(&mut sample, true);
@@ -244,10 +247,24 @@ fn run_serial_loop(
                             rev3_aux: aux_data,
                             has_channel_data: false,
                             has_rev3_aux: true,
+                            control_ack: None,
                         };
 
                         tx.send(sample)
                             .map_err(|_| TelemetryError::ChannelDisconnected)?;
+                    } else if header.kind == TELEMETRY_KIND_CONTROL_ACK
+                        && payload.len() >= TELEMETRY_CONTROL_ACK_SIZE
+                    {
+                        if let Some(ack) = decode_control_ack(payload) {
+                            let sample = TelemetrySample {
+                                timestamp_ms: serial_start_time.elapsed().as_millis() as u32,
+                                control_ack: Some(ack),
+                                ..Default::default()
+                            };
+
+                            tx.send(sample)
+                                .map_err(|_| TelemetryError::ChannelDisconnected)?;
+                        }
                     }
 
                     buffer.drain(0..frame_length);
@@ -383,5 +400,37 @@ mod tests {
         assert_eq!(aux.fan_mode, 1);
         assert!((aux.temperature_c[0] - 28.0).abs() < 1e-6);
         assert_eq!(aux.flags, 0x0001);
+    }
+
+    #[test]
+    fn roundtrip_v1_control_ack_frame() {
+        let mut payload = [0u8; TELEMETRY_CONTROL_ACK_SIZE];
+        payload[0..2].copy_from_slice(&7u16.to_le_bytes());
+        payload[2] = 2; // SIGN
+        payload[3] = 1; // applied
+        payload[4] = 0; // OK
+        payload[5] = 1; // 1 attempt
+        payload[6..10].copy_from_slice(&4_250u32.to_le_bytes());
+
+        let crc = usb_crc16(&payload);
+        let mut hdr = [0u8; USB_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&USB_FRAME_MAGIC);
+        hdr[4] = USB_FRAME_VERSION;
+        hdr[5] = TELEMETRY_KIND_CONTROL_ACK;
+        hdr[6..8].copy_from_slice(&(TELEMETRY_CONTROL_ACK_SIZE as u16).to_le_bytes());
+        hdr[8..10].copy_from_slice(&crc.to_le_bytes());
+
+        let parsed = parse_usb_frame_header(&hdr).expect("Valid v1 CONTROL_ACK header");
+        assert_eq!(parsed.kind, TELEMETRY_KIND_CONTROL_ACK);
+        assert_eq!(parsed.payload_len, TELEMETRY_CONTROL_ACK_SIZE);
+        assert_eq!(parsed.expected_crc, Some(crc));
+        assert_eq!(usb_crc16(&payload), crc);
+
+        let ack = decode_control_ack(&payload).expect("Valid decoded ACK");
+        assert_eq!(ack.cmd_id, 7);
+        assert_eq!(ack.kind_label(), "SIGN");
+        assert!(ack.applied);
+        assert_eq!(ack.attempts, 1);
+        assert!((ack.roundtrip_ms() - 4.25).abs() < 1e-9);
     }
 }

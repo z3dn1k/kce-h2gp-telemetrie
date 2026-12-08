@@ -380,6 +380,7 @@ mod tests {
             rev3_aux: Default::default(),
             has_channel_data: true,
             has_rev3_aux: false,
+            control_ack: None,
         }
     }
 

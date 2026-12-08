@@ -31,6 +31,12 @@ pub const TELEMETRY_COMPACT_PACKET_SIZE: usize = 12;
 /// Protocol packet kind identifier for auxiliary sensor messages.
 pub const TELEMETRY_KIND_AUX: u8 = 42;
 
+/// Protocol packet kind identifier for binary uplink control ACK frames (`Kind = 45`).
+pub const TELEMETRY_KIND_CONTROL_ACK: u8 = 45;
+
+/// Expected payload size in bytes for binary `CONTROL_ACK` (`Kind = 45`) frames.
+pub const TELEMETRY_CONTROL_ACK_SIZE: usize = 10;
+
 /// Expected aux payload size per protocol spec. Kept as a reference constant;
 /// the decoder uses a minimum-length check instead.
 #[allow(dead_code)]
@@ -76,6 +82,55 @@ pub struct Rev3AuxData {
     pub fan_mode: u8,
 }
 
+/// Delivery confirmation for an uplink control command (`fan` or `sign`)
+/// returned by the pit-lane ESP-NOW receiver dongle (`Kind = 45`).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlAckData {
+    /// Command sequence ID assigned by the receiver dongle.
+    pub cmd_id: u16,
+    /// Command kind (`1` = fan, `2` = sign).
+    pub cmd_kind: u8,
+    /// `true` if the onboard MCU acknowledged and applied the command.
+    pub applied: bool,
+    /// Delivery status code (`0` = OK, `1` = timeout, `2` = radio tx error).
+    pub status: u8,
+    /// Number of ESP-NOW transmission attempts performed (`1..=6`).
+    pub attempts: u8,
+    /// End-to-end round-trip latency in microseconds.
+    pub roundtrip_us: u32,
+}
+
+impl ControlAckData {
+    /// Human-readable command type label for UI badges.
+    pub fn kind_label(self) -> &'static str {
+        match self.cmd_kind {
+            1 => "FAN",
+            2 => "SIGN",
+            _ => "CMD",
+        }
+    }
+
+    /// End-to-end round-trip latency in milliseconds.
+    pub fn roundtrip_ms(self) -> f64 {
+        self.roundtrip_us as f64 / 1000.0
+    }
+}
+
+/// Decodes a 10-byte `CONTROL_ACK` (`Kind = 45`) binary payload from the receiver dongle.
+pub fn decode_control_ack(data: &[u8]) -> Option<ControlAckData> {
+    if data.len() < TELEMETRY_CONTROL_ACK_SIZE {
+        return None;
+    }
+    Some(ControlAckData {
+        cmd_id: u16::from_le_bytes([data[0], data[1]]),
+        cmd_kind: data[2],
+        applied: data[3] != 0,
+        status: data[4],
+        attempts: data[5],
+        roundtrip_us: u32::from_le_bytes([data[6], data[7], data[8], data[9]]),
+    })
+}
+
 /// A unified telemetry sample containing synchronized electrical and status measurements.
 #[derive(Default, Debug, Clone)]
 pub struct TelemetrySample {
@@ -91,6 +146,8 @@ pub struct TelemetrySample {
     pub has_channel_data: bool,
     /// Flag indicating whether this sample contains valid auxiliary sensor data.
     pub has_rev3_aux: bool,
+    /// Optional binary `CONTROL_ACK` (`Kind = 45`) delivery report from the receiver dongle.
+    pub control_ack: Option<ControlAckData>,
 }
 
 // Scaling constants matching firmware / C++ specs
@@ -130,12 +187,12 @@ pub fn decode_ina_channel(input: &[u8]) -> ChannelData {
 
     // Safe slice conversions replacing all .unwrap() calls.
     // Shunt and current are encoded as 20-bit signed values (already aligned to bit 0).
-    let shunt_raw =
-        sign_extend_20(u32::from_le_bytes(input[0..4].try_into().unwrap_or([0; 4])));
+    let shunt_raw = sign_extend_20(u32::from_le_bytes(input[0..4].try_into().unwrap_or([0; 4])));
     let bus_voltage_raw = u32::from_le_bytes(input[4..8].try_into().unwrap_or([0; 4]));
     let die_temp_raw = i16::from_le_bytes(input[8..10].try_into().unwrap_or([0; 2]));
-    let current_raw =
-        sign_extend_20(u32::from_le_bytes(input[10..14].try_into().unwrap_or([0; 4])));
+    let current_raw = sign_extend_20(u32::from_le_bytes(
+        input[10..14].try_into().unwrap_or([0; 4]),
+    ));
     let power_raw = u32::from_le_bytes(input[14..18].try_into().unwrap_or([0; 4]));
     let energy_raw = get_u40_le(&input[18..23]);
     let charge_raw = sign_extend_40(get_u40_le(&input[23..28]));
@@ -324,7 +381,9 @@ pub fn decode_embedded_rev3_aux(input: &[u8]) -> Rev3AuxData {
             masked && temp > -126.0
         })
         .map(|(_, &temp)| temp)
-        .fold(None, |acc: Option<f64>, t| Some(acc.map_or(t, |m| m.max(t))))
+        .fold(None, |acc: Option<f64>, t| {
+            Some(acc.map_or(t, |m| m.max(t)))
+        })
         .unwrap_or(-127.0);
 
     let fan_ctrl_raw = i16::from_le_bytes(input[12..14].try_into().unwrap_or([0; 2]));
@@ -710,5 +769,41 @@ mod tests {
         integrator.integrate(&mut s_reboot, true);
         assert_eq!(s_reboot.batt.e, 0.0);
         assert_eq!(s_reboot.batt.ah, 0.0);
+    }
+
+    #[test]
+    fn decode_control_ack_valid_and_short_input() {
+        assert!(decode_control_ack(&[0u8; 9]).is_none());
+
+        let mut payload = [0u8; TELEMETRY_CONTROL_ACK_SIZE];
+        payload[0..2].copy_from_slice(&42u16.to_le_bytes());
+        payload[2] = 1; // fan
+        payload[3] = 1; // applied
+        payload[4] = 0; // OK
+        payload[5] = 2; // 2 attempts
+        payload[6..10].copy_from_slice(&12_500u32.to_le_bytes()); // 12.5 ms
+
+        let ack = decode_control_ack(&payload).expect("Valid 10B ACK frame");
+        assert_eq!(ack.cmd_id, 42);
+        assert_eq!(ack.cmd_kind, 1);
+        assert!(ack.applied);
+        assert_eq!(ack.status, 0);
+        assert_eq!(ack.attempts, 2);
+        assert_eq!(ack.roundtrip_us, 12_500);
+        assert_eq!(ack.kind_label(), "FAN");
+        assert!((ack.roundtrip_ms() - 12.5).abs() < 1e-9);
+
+        let mut timeout_payload = [0u8; TELEMETRY_CONTROL_ACK_SIZE];
+        timeout_payload[0..2].copy_from_slice(&43u16.to_le_bytes());
+        timeout_payload[2] = 2; // sign
+        timeout_payload[3] = 0; // not applied
+        timeout_payload[4] = 1; // timeout
+        timeout_payload[5] = 6;
+        timeout_payload[6..10].copy_from_slice(&210_000u32.to_le_bytes());
+
+        let timeout_ack = decode_control_ack(&timeout_payload).expect("Valid timeout ACK");
+        assert!(!timeout_ack.applied);
+        assert_eq!(timeout_ack.kind_label(), "SIGN");
+        assert_eq!(timeout_ack.status, 1);
     }
 }

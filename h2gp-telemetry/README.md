@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![CI](https://github.com/z3dn1k/kce-h2gp-telemetrie/actions/workflows/ci.yml/badge.svg)](https://github.com/z3dn1k/kce-h2gp-telemetrie/actions/workflows/ci.yml)
 [![GUI](https://img.shields.io/badge/GUI-egui%200.31-blue.svg)](https://github.com/emilk/egui)
-[![Tests](https://img.shields.io/badge/tests-79%20passed-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-89%20passed-brightgreen.svg)]()
 [![Clippy](https://img.shields.io/badge/clippy-zero%20warnings-brightgreen.svg)]()
 [![Unsafe](https://img.shields.io/badge/unsafe-forbidden-success.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-informational.svg)](LICENSE)
@@ -15,6 +15,7 @@ A high-performance, real-time telemetry acquisition, visualization, and diagnost
 ## Table of Contents
 
 - [Overview](#overview)
+- [Repository Structure](#repository-structure)
 - [Key Features](#key-features)
 - [Display Precision & Rounding Standard (`RACE` vs `DETAIL`)](#display-precision--rounding-standard-race-vs-detail)
 - [Architecture & Concurrency](#architecture--concurrency)
@@ -23,6 +24,7 @@ A high-performance, real-time telemetry acquisition, visualization, and diagnost
 - [Configuration (`config.toml`)](#configuration-configtoml)
 - [Keyboard Shortcuts](#keyboard-shortcuts)
 - [Getting Started](#getting-started)
+- [Firmware Build & Flash (PlatformIO)](#firmware-build--flash-platformio)
 - [Testing & Code Quality](#testing--code-quality)
 - [License & Author](#license--author)
 
@@ -34,7 +36,26 @@ In the Horizon Hydrogen Grand Prix, vehicles are powered by a hybrid powertrain:
 1. **Hydrogen Fuel Cell (PEMFC)** — delivers continuous baseline power from pressurized hydrogen gas.
 2. **Battery / Capacitor Bank (BATT/CBANK)** — assists during high-draw acceleration bursts and absorbs regenerative energy.
 
-Optimizing fuel consumption, managing capacitor state-of-charge, and preventing fuel cell membrane starvation requires instant, reliable trackside telemetry. This dashboard decodes raw binary sensor frames transmitted over USB/Radio at up to **30 Hz**, displays live dual-channel power flows, detects physical anomalies, logs data to disk without blocking the UI thread, and provides bidirectional control commands back to the vehicle's microcontroller.
+Optimizing fuel consumption, managing capacitor state-of-charge, and preventing fuel cell membrane starvation requires instant, reliable trackside telemetry. This dashboard decodes raw binary sensor frames transmitted over ESP-NOW and USB (`H2GP v1` + CRC-16), displays live dual-channel power flows, detects physical anomalies, logs data to disk without blocking the UI thread, and provides bidirectional control commands with `CONTROL_ACK` delivery confirmation back from the vehicle's microcontroller.
+
+---
+
+## Repository Structure
+
+```text
+h2gp-telemetry/
+├── src/                        # Rust desktop dashboard modules (main, ui, protocol, serial, ...)
+├── firmware/
+│   ├── mcu/MCU.ino             # Onboard car firmware (Seeed XIAO ESP32-C3 Rev3)
+│   ├── receiver/receiver.ino   # Pit-lane USB <-> ESP-NOW receiver dongle firmware
+│   ├── pio_src/                # PlatformIO C++ entry wrappers (mcu_entry.cpp, receiver_entry.cpp)
+│   ├── platformio.ini          # Build profiles (bench, race, receiver, receiver_debug)
+│   └── README.md               # Firmware build & upload reference
+├── docs/                       # Technical documentation, implementation plans & archive/
+├── data/data.csv               # Recorded sample dataset for offline Demo Mode
+├── config.toml                 # Runtime thresholds, port defaults & display settings
+└── Cargo.toml                  # Rust dependencies & build metadata
+```
 
 ---
 
@@ -75,17 +96,23 @@ To eliminate jittering `xx.xxx` thousandth noise and keep the pit-crew dashboard
 
 ## Architecture & Concurrency
 
-The application utilizes a multi-threaded architecture separated into decoupled I/O and rendering domains communicating via type-safe `std::sync::mpsc` channels:
+The wireless telemetry chain connects the onboard vehicle controller to the pit-lane desktop dashboard via an ESP-NOW bridge, while the Rust UI isolates serial/demo I/O from rendering via type-safe `std::sync::mpsc` channels:
 
 ```
+┌───────────────────────────┐   ESP-NOW (ch 1)   ┌────────────────────────────────┐
+│   Car MCU (mcu/MCU.ino)   │ ─────────────────▶ │ Pit Dongle (receiver.ino)      │
+│  Seeed XIAO ESP32-C3 Rev3 │ ◀───────────────── │ Seeed XIAO ESP32-C3 (13 dBm)   │
+│  2× INA228, Finder, Fan   │  12B Ctrl + ACK    │ Bridges ESP-NOW ◀─▶ H2GP v1 USB │
+└───────────────────────────┘                    └───────────────┬────────────────┘
+                                                                 │ USB CDC 115200 Bd
+                                                                 ▼
 ┌────────────────────────────────┐               ┌────────────────────────────────┐
 │      Serial Worker Thread      │               │       Demo Replay Thread       │
 │          (serial.rs)           │               │           (demo.rs)            │
 │  - Non-blocking USB streaming  │               │  - Reads recorded data.csv     │
-│  - Stream magic synchronization│               │  - Synthetic monotonic clock   │
-│  - Binary frame unpacking      │               │  - 10 Hz steady sample rate    │
-│  - Buffered data.csv logging   │               └───────────────┬────────────────┘
-└───────────────┬────────────────┘                               │
+│  - "H2GP" v1 + CRC-16 verify   │               │  - Synthetic monotonic clock   │
+│  - Main / Compact / Aux / ACK  │               │  - 10 Hz steady sample rate    │
+└───────────────┬────────────────┘               └───────────────┬────────────────┘
                 │             mpsc::Sender<TelemetrySample>      │
                 └────────────────────────┬───────────────────────┘
                                          │
@@ -96,15 +123,14 @@ The application utilizes a multi-threaded architecture separated into decoupled 
                         │  - eframe / egui 30 FPS render  │
                         │  - Standalone Anomaly Engine    │
                         │  - Rolling DataManager buffer   │
-                        │  - Interactive Oscilloscope     │
-                        │  - Keyboard shortcut dispatch   │
+                        │  - CONTROL_ACK delivery badge   │
                         └────────────────┬────────────────┘
                                          │ mpsc::Sender<String>
-                                         ▼ (Outgoing JSON uplink commands)
+                                         ▼ (Outgoing JSON uplink: fan / sign)
                         ┌─────────────────────────────────┐
-                        │       MCU Uplink Channel        │
-                        │  - Fan mode & PWM duty          │
-                        │  - Driver 3-letter sign         │
+                        │   Pit Dongle -> Car MCU Uplink  │
+                        │  - Up to 6× ESP-NOW retries     │
+                        │  - Returns Kind 45 CONTROL_ACK  │
                         └─────────────────────────────────┘
 ```
 
@@ -118,39 +144,46 @@ The application utilizes a multi-threaded architecture separated into decoupled 
 
 To minimize serial bus latency and transmission overhead, raw text CSV streaming was replaced with a packed binary framing protocol.
 
-### Frame Layout (10-byte header):
+### Frame Layout (`H2GP v1`, 10-byte header + CRC-16/CCITT-FALSE):
 ```
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |       'H'     |      '2'      |      'G'      |      'P'      |  Magic (0x48, 0x32, 0x47, 0x50)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|     Kind      |    Reserved   |          Payload Length       |  Kind (1=Main 88B, 2=Compact 12B, 42=Aux)
+|  Version (1)  |     Kind      |       Payload Length (LE)     |  Kind (1=Main 88B, 2=Compact 12B, 42=Aux, 45=Control ACK)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|          CRC / Sequence       |                                  Payload Data...
+|    CRC-16/CCITT-FALSE (LE)    |                                  Payload Data...
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
+*(Legacy frames with `byte[4] == Kind`, `byte[5] == 0`, and no CRC remain supported as a parser fallback.)*
 
-### INA228 Dual-Channel Registers (28 bytes per channel):
-The main packet carries two 28-byte raw register slices from **Texas Instruments INA228** power monitors:
+### INA228 Dual-Channel Registers & Embedded AUX (`Kind = 1`, 88 bytes):
+Bytes `16..44` (Battery) and `44..72` (Fuel Cell) carry two 28-byte raw register slices from **Texas Instruments INA228** power monitors, followed by a 16-byte embedded Rev3 auxiliary block at `72..88`:
 - **Bus Voltage ($V$)**: 24-bit unsigned $\times 0.0001953125\text{ V}$
-- **Current ($I$)**: 20-bit signed (arithmetic right-shift 4) with sign-extension $\times \frac{32.0}{524288.0}\text{ A}$
-- **Shunt Voltage ($V_{shunt}$)**: 20-bit signed $\times 0.0003125 \times 1000.0\text{ mV}$
+- **Current ($I$)**: 20-bit signed (LSB-aligned) with sign-extension $\times \frac{32.0}{524288.0}\text{ A}$
+- **Shunt Voltage ($V_{shunt}$)**: 20-bit signed $\times 0.0003125\text{ mV}$
 - **Die Temperature ($T$)**: 16-bit signed $\times \frac{1.0}{128.0}\,^\circ\text{C}$
-- **Power ($P$)**: 24-bit unsigned $\times (3.2 \times I_{LSB})\text{ W}$
+- **Power ($P$)**: 24-bit unsigned $\times (3.2 \times I_{LSB})\text{ W}$ (auto-derived as $V \cdot I$ if omitted)
 - **Energy ($E$)**: 40-bit unsigned $\times (16.0 \times P_{LSB})\text{ J}$
 - **Charge ($Ah$)**: 40-bit signed $\times \frac{I_{LSB}}{3600.0}\text{ Ah}$
+- **Embedded Rev3 AUX (`72..88`)**: 4× DS18B20 temperatures (`i16`, `raw / 16.0`), sensor valid mask & count, fan PWM duty & mode (`0=Auto, 1=Manual, 2=Off`), fan control temperature (`raw / 128.0`), and power-stage flags (`0x01=SHORT`, `0x02=PURGE`).
 
 ### Compact ESP32 Packet (`Kind = 2`, 12 bytes payload — Minimal Bandwidth Mode):
 To minimize radio/USB traffic from the ESP32, the vehicle MCU can send just **12 bytes** of raw measurements (`22 bytes` total with frame header) instead of full 88-byte INA228 register dumps:
 - Bytes `0..6` (`batt`) and `6..12` (`fc`), Little Endian: `V_mV` (`u16`), `I_mA` (`i16`), `T_d10` (`i16`, tenths of °C; `i16::MIN` = disconnected).
 - **Computed on PC (`protocol::PcChannelIntegrator`)**: instantaneous power ($P = V \cdot I$), cumulative energy ($E$ in J), cumulative charge ($Ah$), SMA/EMA smoothing, power-mix ratio, and anomaly checks. Full `Kind = 1` frames with omitted power/energy registers also fall back to PC-side calculation automatically.
 
-### AUX Packet (Kind 42):
-Contains power board Rev3 auxiliary diagnostics:
+### AUX Packet (`Kind = 42`, 15 bytes standalone):
+Contains standalone power board Rev3 auxiliary diagnostics when sent outside `Kind = 1`:
 - Up to 4 external temperature sensors ($T = \text{raw} / 16.0\,^\circ\text{C}$; sentinel `i16::MIN` maps to $-127.0\,^\circ\text{C}$ for disconnected probes).
 - Fuel cell conditioning bitmask flags (`0x01`: Short-circuiting / *Zkracování*, `0x02`: Hydrogen Purge / *Odvod*).
 - Active fan PWM duty percentage and commanded fan mode (`Auto`, `Manual`, `Off`).
+
+### Control ACK Packet (`Kind = 45`, 10 bytes):
+Sent by `receiver.ino` back to the Rust UI after an uplink JSON command (`fan` or `sign`) is acknowledged by the car MCU or exhausts retries:
+- `cmd_id` (`u16 LE`), `cmd_kind` (`u8`: `1=FAN, 2=SIGN`), `applied` (`u8`), `status` (`u8`: `0=OK, 1=Timeout`), `attempts` (`u8`), `roundtrip_us` (`u32 LE`).
+- Rendered in the bottom Control Panel footer (`✓ FAN OK · 12.0 ms (1×)` or `✗ SIGN TIMEOUT (6×)`).
 
 ---
 
@@ -233,13 +266,35 @@ cargo run --release
 
 ---
 
+## Firmware Build & Flash (PlatformIO)
+
+Both onboard and pit-lane boards run on **Seeed Studio XIAO ESP32-C3** (`80 MHz`, `ARDUINO_USB_MODE=1`, `ARDUINO_USB_CDC_ON_BOOT=1`). Detailed setup is in [`firmware/README.md`](firmware/README.md).
+
+```bash
+cd firmware
+
+# Build all firmware targets (MCU bench, MCU race, receiver, receiver debug)
+pio run
+
+# Upload onboard MCU firmware (car)
+pio run -e xiao_esp32c3_race --target upload
+
+# Upload pit-lane receiver dongle (PC)
+pio run -e xiao_esp32c3_receiver --target upload
+```
+
+> **Linux serial permissions (`/dev/ttyACM0`)**: Add your user to `uucp,lock` (Arch/CachyOS) or `dialout` (Ubuntu/Debian) and re-login/reboot.
+
+---
+
 ## Testing & Code Quality
  
 ```bash
-# Run all 79 unit tests
+# Run unit tests (89 passed, 1 ignored)
 cargo test
 
-# Run strict Clippy linter
+# Run formatting & strict Clippy linter
+cargo fmt --check
 cargo clippy -- -D warnings
 
 # Build complete offline HTML documentation
@@ -247,16 +302,16 @@ cargo doc --no-deps --open
 ```
 
 ### Test Suite Summary:
-- **`protocol::tests` (26 tests)**: Sign extension (20-bit and 40-bit), INA228 LSB conversions, PC-side power derivation, compact 12-byte ESP32 packet decoding, `PcChannelIntegrator`, buffer underflow handling, and sentinel temperature mapping.
+- **`protocol::tests` (29 tests)**: Sign extension (20-bit and 40-bit), INA228 LSB conversions, PC-side power derivation, compact 12-byte ESP32 packet decoding, `PcChannelIntegrator`, CRC-16/CCITT-FALSE, embedded 16B Rev3 AUX, and binary `CONTROL_ACK` (`Kind = 45`) decoding.
 - **`display::tests` (5 tests)**: Race vs Detail rounding, zero sanitization, `J -> kJ -> MJ` and `mAh -> Ah` auto-scaling, disconnected probe `--` rendering, threshold coloring, and 5 Hz cadence + critical spike bypass.
 - **`datamanager::tests` (7 tests)**: Monotonicity reset guards, SMA rolling averages, min/max tracking, batch buffer draining, and summary exports.
 - **`config::tests` (8 tests)**: TOML serialization round-trips, legacy partial TOML backward compatibility, default fallback handling, range validation, and disk persistence.
 - **`anomaly::tests` (10 tests)**: Voltage sag detection, overcurrent triggers, thermal safety limits, condition flags, and concurrent channel/aux short detection.
-- **`serial::tests` (3 tests)**: Port detection safety, max payload bounds constant, and USB frame magic bytes verification.
-- **`demo::tests` (2 tests, 1 ignored)**: CSV line parsing and validation rejection.
+- **`serial::tests` (8 tests)**: Port detection, max payload bounds, `H2GP v1` + CRC-16 frame parsing, legacy fallback headers, embedded AUX roundtrip, and `CONTROL_ACK` roundtrip.
+- **`demo::tests` (3 tests: 2 active, 1 ignored)**: CSV line parsing and validation rejection.
 - **`logger::tests` (3 tests)**: CSV header creation, anomaly formatted output, and immediate flush persistence.
-- **`report::tests` (5 tests)**: HTML/Markdown generation, HTML escaping, energy delta/regen calculations, timestamp slug formatting, and offline CSV analysis.
-- **`main::tests` (10 tests)**: Connection state transitions, uptime formatting, pause toggles, precision mode toggle, PPS reset, zoom controls, recenter, health badges, bounded alert queue rotation, and report modal triggering.
+- **`report::tests` (6 tests)**: HTML/Markdown generation, HTML escaping, energy delta/regen calculations, timestamp slug formatting, and offline CSV analysis.
+- **`main::tests` (11 tests)**: Connection state transitions, uptime formatting, pause toggles, precision mode toggle, PPS reset, zoom controls, recenter, health badges, bounded alert queue rotation, report modal triggering, and `CONTROL_ACK` badge formatting.
 
 ---
 

@@ -148,6 +148,7 @@ pub fn parse_csv_line(line: &str, timestamp_ms: u32) -> Option<TelemetrySample> 
         },
         has_rev3_aux: false,
         rev3_aux: Default::default(),
+        control_ack: None,
     })
 }
 

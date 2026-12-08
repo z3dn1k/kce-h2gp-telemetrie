@@ -1,9 +1,13 @@
 // H2GP Rev3 Vehicle MCU Firmware (Seeed Studio XIAO ESP32-C3 @ 80 MHz)
-// Protocol: Custom H2GP v1 binary USB frames (Kind 1 = 88B INA228+AUX, Kind 2 = 12B compact)
-// Uplink: Non-blocking JSON commands ({"cmd":"fan",...}, {"cmd":"sign",...})
+// Wireless: ESP-NOW downlink (88B) & uplink (12B control + ACK) <-> receiver.ino
+// USB: Custom H2GP v1 binary USB frames + non-blocking JSON uplink
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <esp_idf_version.h>
 #include <esp_timer.h>
 #include <driver/ledc.h>
 #include <math.h>
@@ -15,11 +19,33 @@
 // ==========================================
 // 1 = stolní HIL / obhajoba bez připojených čipů INA228 simuluje dynamická data,
 // 0 = ostré závodní nasazení (pouze reálné hodnoty z I2C INA228).
+#ifndef H2GP_BENCH_SIM_IF_NO_INA
 #define H2GP_BENCH_SIM_IF_NO_INA 1
+#endif
 
 // 0 = plný 88B rámec Kind 1 (vč. vnořených 16B AUX dat),
 // 1 = úsporný 12B kompaktní rámec Kind 2 (výkon/energie počítány na PC).
+#ifndef H2GP_USE_COMPACT_MODE
 #define H2GP_USE_COMPACT_MODE 0
+#endif
+
+// 1 = odesílat telemetrii i bezdrátově přes ESP-NOW do receiveru, 0 = jen USB
+#ifndef H2GP_ENABLE_ESPNOW
+#define H2GP_ENABLE_ESPNOW 1
+#endif
+
+// 1 = zrcadlit H2GP rámec i přes USB Serial (pokud je připojený kabel)
+#ifndef H2GP_MIRROR_USB
+#define H2GP_MIRROR_USB 1
+#endif
+
+#ifndef H2GP_ESPNOW_CHANNEL
+#define H2GP_ESPNOW_CHANNEL 1
+#endif
+
+#ifndef H2GP_WIFI_TX_POWER
+#define H2GP_WIFI_TX_POWER WIFI_POWER_13dBm
+#endif
 
 // ==========================================
 // 1. DEFINICE PINŮ (Seeed XIAO ESP32-C3)
@@ -124,6 +150,20 @@ constexpr uint16_t AUX_FLAG_FAN_MANUAL = 0x0010;
 constexpr uint16_t AUX_FLAG_FAN_OFF = 0x0020;
 constexpr uint16_t AUX_FLAG_TIMER_FAULT = 0x0040;
 
+// Binární ESP-NOW řídicí paket (12 B, identický pro MCU.ino i receiver.ino)
+constexpr uint8_t CTRL_MAGIC_0 = 0x48; // 'H'
+constexpr uint8_t CTRL_MAGIC_1 = 0x32; // '2'
+constexpr uint8_t CTRL_VER = 1;
+constexpr uint8_t CTRL_KIND_FAN = 1;
+constexpr uint8_t CTRL_KIND_SIGN = 2;
+constexpr uint8_t CTRL_KIND_ACK = 3;
+constexpr uint8_t CTRL_KIND_HELLO = 4;
+constexpr size_t CTRL_PACKET_SIZE = 12;
+constexpr uint8_t CTRL_QUEUE_CAP = 6;
+constexpr uint8_t ESPNOW_UNICAST_FAIL_FALLBACK = 12;
+constexpr uint32_t ESPNOW_TX_BUSY_TIMEOUT_MS = 60;
+constexpr uint8_t kEspNowBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
 // ==========================================
 // 5. GLOBÁLNÍ STAV A ČASOVAČE
 // ==========================================
@@ -188,6 +228,27 @@ uint32_t nextTelemetryMs = 0;
 constexpr size_t RX_LINE_CAP = 160;
 char rxLineBuf[RX_LINE_CAP] = {};
 size_t rxLineLen = 0;
+
+struct PendingCtrlCmd {
+    uint8_t srcMac[6] = {};
+    uint16_t cmdId = 0;
+    uint8_t kind = 0;
+    uint8_t fanMode = FAN_MODE_AUTO;
+    uint8_t fanDuty = FAN_FAILSAFE_DUTY_PERCENT;
+    char driver[3] = {'S', 'K', 'L'};
+};
+
+bool espNowReady = false;
+bool hasReceiverPeer = false;
+uint8_t receiverPeerMac[6] = {};
+volatile bool espNowTxBusy = false;
+volatile uint32_t espNowTxStartedMs = 0;
+volatile uint8_t espNowConsecFail = 0;
+portMUX_TYPE ctrlMux = portMUX_INITIALIZER_UNLOCKED;
+PendingCtrlCmd ctrlQueue[CTRL_QUEUE_CAP];
+volatile uint8_t ctrlHead = 0;
+volatile uint8_t ctrlTail = 0;
+volatile uint8_t ctrlCount = 0;
 
 // ==========================================
 // 6. HARDWAROVÉ ČASOVAČE SPÍNÁNÍ (IRAM_ATTR)
@@ -322,6 +383,10 @@ bool optionalPeripheralWorkAllowed(const uint32_t nowMs) {
 // ==========================================
 // 7. POMOCNÉ FUNKCE PRO BITY A PROTOKOL H2GP
 // ==========================================
+inline uint16_t getU16Le(const uint8_t* in) {
+    return static_cast<uint16_t>(in[0]) | (static_cast<uint16_t>(in[1]) << 8);
+}
+
 inline void putU16Le(uint8_t* out, const uint16_t value) {
     out[0] = static_cast<uint8_t>(value & 0xFFU);
     out[1] = static_cast<uint8_t>((value >> 8) & 0xFFU);
@@ -366,6 +431,10 @@ bool writeUsbFrame(const uint8_t kind, const uint8_t* payload, const size_t payl
     header[5] = kind;
     putU16Le(header + 6, static_cast<uint16_t>(payloadLen));
     putU16Le(header + 8, usbCrc16(payload, payloadLen));
+
+    if (Serial.availableForWrite() < static_cast<int>(sizeof(header) + payloadLen)) {
+        return false;
+    }
 
     return Serial.write(header, sizeof(header)) == sizeof(header) &&
            Serial.write(payload, payloadLen) == payloadLen;
@@ -765,7 +834,6 @@ bool setupFanPwm() {
     chCfg.gpio_num = FAN_PWM_PIN;
     chCfg.speed_mode = LEDC_LOW_SPEED_MODE;
     chCfg.channel = FAN_PWM_CHANNEL;
-    chCfg.intr_type = LEDC_INTR_DISABLE;
     chCfg.timer_sel = FAN_PWM_TIMER;
     chCfg.duty = 0;
     chCfg.hpoint = 0;
@@ -875,6 +943,10 @@ void encodeInaBlock(const InaRawChannel& ch, uint8_t* out) {
     putU40Le(out + 23, static_cast<uint64_t>(ch.chargeRaw));
 }
 
+#if H2GP_ENABLE_ESPNOW
+void sendEspNowTelemetry(const uint8_t* data, const size_t len, const uint32_t nowMs);
+#endif
+
 void transmitTelemetry(const uint32_t nowMs) {
     const uint16_t auxFlags = buildAuxFlags(nowMs);
     const bool freshExt = (auxFlags & AUX_FLAG_EXT_TEMP_FRESH) != 0;
@@ -897,7 +969,22 @@ void transmitTelemetry(const uint32_t nowMs) {
     };
     packHalf(battSample, compact + 0);
     packHalf(fcSample, compact + 6);
-    writeUsbFrame(USB_KIND_COMPACT, compact, sizeof(compact));
+
+#if H2GP_ENABLE_ESPNOW
+    if (espNowReady) {
+        uint8_t radioCompact[3 + TELEMETRY_COMPACT_PAYLOAD_SIZE] = {
+            CTRL_MAGIC_0, CTRL_MAGIC_1, USB_KIND_COMPACT
+        };
+        memcpy(radioCompact + 3, compact, sizeof(compact));
+        sendEspNowTelemetry(radioCompact, sizeof(radioCompact), nowMs);
+    }
+#endif
+
+#if H2GP_MIRROR_USB
+    if (Serial) {
+        writeUsbFrame(USB_KIND_COMPACT, compact, sizeof(compact));
+    }
+#endif
 
     uint8_t aux[15] = {};
     aux[0] = tempSensorCount;
@@ -909,7 +996,22 @@ void transmitTelemetry(const uint32_t nowMs) {
     aux[11] = fanDutyPercent;
     putU16Le(aux + 12, auxFlags);
     aux[14] = fanControlMode;
-    writeUsbFrame(USB_KIND_AUX, aux, sizeof(aux));
+
+#if H2GP_ENABLE_ESPNOW
+    if (espNowReady) {
+        uint8_t radioAux[3 + sizeof(aux)] = {
+            CTRL_MAGIC_0, CTRL_MAGIC_1, USB_KIND_AUX
+        };
+        memcpy(radioAux + 3, aux, sizeof(aux));
+        sendEspNowTelemetry(radioAux, sizeof(radioAux), nowMs);
+    }
+#endif
+
+#if H2GP_MIRROR_USB
+    if (Serial) {
+        writeUsbFrame(USB_KIND_AUX, aux, sizeof(aux));
+    }
+#endif
 #else
     uint8_t payload[TELEMETRY_MAIN_PAYLOAD_SIZE] = {};
     uint16_t status = 0;
@@ -941,7 +1043,17 @@ void transmitTelemetry(const uint32_t nowMs) {
     putU16Le(payload + 84, static_cast<uint16_t>(fanControlTempRaw128));
     putU16Le(payload + 86, auxFlags);
 
-    writeUsbFrame(USB_KIND_MAIN_TELEMETRY, payload, sizeof(payload));
+#if H2GP_ENABLE_ESPNOW
+    if (espNowReady) {
+        sendEspNowTelemetry(payload, sizeof(payload), nowMs);
+    }
+#endif
+
+#if H2GP_MIRROR_USB
+    if (Serial) {
+        writeUsbFrame(USB_KIND_MAIN_TELEMETRY, payload, sizeof(payload));
+    }
+#endif
 #endif
 }
 
@@ -1050,7 +1162,225 @@ void pollSerialCommands(const uint32_t nowMs) {
 }
 
 // ==========================================
-// 13. SETUP A HLAVNÍ SMYČKA
+// 13. ESP-NOW BEZDRÁTOVÁ KOMUNIKACE
+// ==========================================
+bool queueCtrlCmd(const PendingCtrlCmd& cmd) {
+    bool queued = false;
+    portENTER_CRITICAL(&ctrlMux);
+    if (ctrlCount < CTRL_QUEUE_CAP) {
+        ctrlQueue[ctrlTail] = cmd;
+        ctrlTail = static_cast<uint8_t>((ctrlTail + 1U) % CTRL_QUEUE_CAP);
+        ctrlCount = static_cast<uint8_t>(ctrlCount + 1U);
+        queued = true;
+    }
+    portEXIT_CRITICAL(&ctrlMux);
+    return queued;
+}
+
+bool popCtrlCmd(PendingCtrlCmd& cmd) {
+    bool ok = false;
+    portENTER_CRITICAL(&ctrlMux);
+    if (ctrlCount > 0) {
+        cmd = ctrlQueue[ctrlHead];
+        ctrlHead = static_cast<uint8_t>((ctrlHead + 1U) % CTRL_QUEUE_CAP);
+        ctrlCount = static_cast<uint8_t>(ctrlCount - 1U);
+        ok = true;
+    }
+    portEXIT_CRITICAL(&ctrlMux);
+    return ok;
+}
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+void onEspNowSent(const esp_now_send_info_t* info, esp_now_send_status_t status) {
+    (void)info;
+    espNowTxBusy = false;
+    if (status == ESP_NOW_SEND_SUCCESS) {
+        espNowConsecFail = 0;
+    } else if (espNowConsecFail < 255) {
+        espNowConsecFail = static_cast<uint8_t>(espNowConsecFail + 1U);
+    }
+}
+#else
+void onEspNowSent(const uint8_t* mac, esp_now_send_status_t status) {
+    (void)mac;
+    espNowTxBusy = false;
+    if (status == ESP_NOW_SEND_SUCCESS) {
+        espNowConsecFail = 0;
+    } else if (espNowConsecFail < 255) {
+        espNowConsecFail = static_cast<uint8_t>(espNowConsecFail + 1U);
+    }
+}
+#endif
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+    if (info == nullptr || info->src_addr == nullptr || data == nullptr) return;
+    const uint8_t* srcMac = info->src_addr;
+#else
+void onEspNowRecv(const uint8_t* srcMac, const uint8_t* data, int len) {
+    if (srcMac == nullptr || data == nullptr) return;
+#endif
+    if (len != static_cast<int>(CTRL_PACKET_SIZE)) return;
+    if (data[0] != CTRL_MAGIC_0 || data[1] != CTRL_MAGIC_1 || data[2] != CTRL_VER) return;
+    if (usbCrc16(data, 10) != getU16Le(data + 10)) return;
+
+    const uint8_t kind = data[3];
+    if (kind != CTRL_KIND_FAN && kind != CTRL_KIND_SIGN && kind != CTRL_KIND_HELLO) return;
+
+    PendingCtrlCmd cmd;
+    memcpy(cmd.srcMac, srcMac, sizeof(cmd.srcMac));
+    cmd.cmdId = getU16Le(data + 4);
+    cmd.kind = kind;
+    if (kind == CTRL_KIND_FAN) {
+        cmd.fanMode = data[6];
+        cmd.fanDuty = data[7];
+    } else if (kind == CTRL_KIND_SIGN) {
+        cmd.driver[0] = static_cast<char>(data[6]);
+        cmd.driver[1] = static_cast<char>(data[7]);
+        cmd.driver[2] = static_cast<char>(data[8]);
+    }
+    queueCtrlCmd(cmd);
+}
+
+bool setupEspNow() {
+#if !H2GP_ENABLE_ESPNOW
+    return false;
+#else
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    WiFi.setSleep(false);
+    WiFi.setTxPower(H2GP_WIFI_TX_POWER);
+    if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) return false;
+    if (esp_now_init() != ESP_OK) return false;
+
+    esp_now_register_send_cb(onEspNowSent);
+    esp_now_register_recv_cb(onEspNowRecv);
+
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(H2GP_ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
+
+    esp_now_peer_info_t bcast = {};
+    memcpy(bcast.peer_addr, kEspNowBroadcastMac, 6);
+    bcast.channel = H2GP_ESPNOW_CHANNEL;
+    bcast.encrypt = false;
+    bcast.ifidx = WIFI_IF_STA;
+    const esp_err_t err = esp_now_add_peer(&bcast);
+    return err == ESP_OK || err == ESP_ERR_ESPNOW_EXIST;
+#endif
+}
+
+#if H2GP_ENABLE_ESPNOW
+void learnReceiverPeer(const uint8_t* srcMac) {
+    if (!espNowReady || srcMac == nullptr) return;
+    if (hasReceiverPeer && memcmp(receiverPeerMac, srcMac, 6) == 0) {
+        espNowConsecFail = 0;
+        return;
+    }
+
+    if (hasReceiverPeer) {
+        esp_now_del_peer(receiverPeerMac);
+    }
+
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, srcMac, 6);
+    peer.channel = H2GP_ESPNOW_CHANNEL;
+    peer.encrypt = false;
+    peer.ifidx = WIFI_IF_STA;
+    const esp_err_t addRes = esp_now_add_peer(&peer);
+    if (addRes == ESP_OK || addRes == ESP_ERR_ESPNOW_EXIST) {
+        memcpy(receiverPeerMac, srcMac, 6);
+        hasReceiverPeer = true;
+        espNowConsecFail = 0;
+    }
+}
+
+void sendEspNowTelemetry(const uint8_t* data, const size_t len, const uint32_t nowMs) {
+    if (!espNowReady || data == nullptr || len == 0) return;
+
+    if (espNowTxBusy) {
+        if (nowMs - espNowTxStartedMs < ESPNOW_TX_BUSY_TIMEOUT_MS) {
+            return;
+        }
+        espNowTxBusy = false;
+    }
+
+    if (hasReceiverPeer && espNowConsecFail >= ESPNOW_UNICAST_FAIL_FALLBACK) {
+        hasReceiverPeer = false;
+        espNowConsecFail = 0;
+    }
+
+    const uint8_t* dst = hasReceiverPeer ? receiverPeerMac : kEspNowBroadcastMac;
+    espNowTxBusy = true;
+    espNowTxStartedMs = nowMs;
+    if (esp_now_send(dst, data, len) != ESP_OK) {
+        espNowTxBusy = false;
+    }
+}
+#endif
+
+void sendEspNowAck(const uint8_t* dstMac, const uint16_t cmdId, const uint8_t status) {
+    if (!espNowReady || dstMac == nullptr) return;
+
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, dstMac, 6);
+    peer.channel = H2GP_ESPNOW_CHANNEL;
+    peer.encrypt = false;
+    peer.ifidx = WIFI_IF_STA;
+    const esp_err_t addRes = esp_now_add_peer(&peer);
+    if (addRes != ESP_OK && addRes != ESP_ERR_ESPNOW_EXIST) return;
+
+    uint8_t ack[CTRL_PACKET_SIZE] = {};
+    ack[0] = CTRL_MAGIC_0;
+    ack[1] = CTRL_MAGIC_1;
+    ack[2] = CTRL_VER;
+    ack[3] = CTRL_KIND_ACK;
+    putU16Le(ack + 4, cmdId);
+    ack[6] = fanControlMode;
+    ack[7] = fanDutyPercent;
+    ack[8] = status;
+    ack[9] = 0;
+    putU16Le(ack + 10, usbCrc16(ack, 10));
+    esp_now_send(dstMac, ack, sizeof(ack));
+}
+
+void processEspNowCommands(const uint32_t nowMs) {
+    PendingCtrlCmd cmd;
+    while (popCtrlCmd(cmd)) {
+#if H2GP_ENABLE_ESPNOW
+        learnReceiverPeer(cmd.srcMac);
+#endif
+        if (cmd.kind == CTRL_KIND_HELLO) {
+            continue;
+        }
+
+        uint8_t status = 0; // 0 = applied, 1 = rejected
+        if (cmd.kind == CTRL_KIND_FAN) {
+            if (cmd.fanMode == FAN_MODE_MANUAL) {
+                manualFanDutyPercent = clampDuty(cmd.fanDuty);
+                fanControlMode = FAN_MODE_MANUAL;
+                updateFanControl(nowMs);
+            } else if (cmd.fanMode == FAN_MODE_OFF) {
+                fanControlMode = FAN_MODE_OFF;
+                updateFanControl(nowMs);
+            } else if (cmd.fanMode == FAN_MODE_AUTO) {
+                fanControlMode = FAN_MODE_AUTO;
+                updateFanControl(nowMs);
+            } else {
+                status = 1;
+            }
+        } else if (cmd.kind == CTRL_KIND_SIGN) {
+            char tmp[4] = {cmd.driver[0], cmd.driver[1], cmd.driver[2], '\0'};
+            sanitizeDriverCode(tmp);
+        } else {
+            status = 1;
+        }
+        sendEspNowAck(cmd.srcMac, cmd.cmdId, status);
+    }
+}
+
+// ==========================================
+// 14. SETUP A HLAVNÍ SMYČKA
 // ==========================================
 void setup() {
     // Kritická bezpečnostní sekvence před čímkoliv jiným (Q-004):
@@ -1065,10 +1395,13 @@ void setup() {
 
     Serial.begin(115200);
     Wire.begin(SDA_PIN, SCL_PIN);
-    Wire.setTimeOut(20);
+    Wire.setClock(400000);
+    Wire.setTimeOut(5);
 
     battInaPresent = initIna228(INA1_ADDR);
     fcInaPresent = initIna228(INA2_ADDR);
+
+    espNowReady = setupEspNow();
 
     if (setupTimers()) {
         switchingTimersStartedMs = millis();
@@ -1088,6 +1421,7 @@ void setup() {
 void loop() {
     const uint32_t nowMs = millis();
     pollSerialCommands(nowMs);
+    processEspNowCommands(nowMs);
 
     if (static_cast<int32_t>(nowMs - nextTelemetryMs) >= 0) {
         do {

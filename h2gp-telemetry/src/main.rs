@@ -209,6 +209,8 @@ pub struct TelemetryApp {
     pub precision_mode: DisplayPrecisionMode,
     /// Smoothed and cadence-throttled display state for steady race numeric readouts.
     pub display_state: MetricDisplayState,
+    /// Optional transient status badge for the latest uplink command ACK/timeout (`(message, ok, display_until)`).
+    pub control_ack_status: Option<(String, bool, Instant)>,
 }
 
 impl Default for TelemetryApp {
@@ -272,6 +274,7 @@ impl Default for TelemetryApp {
             report_toast: None,
             precision_mode,
             display_state: MetricDisplayState::new(),
+            control_ack_status: None,
         }
     }
 }
@@ -332,6 +335,26 @@ impl TelemetryApp {
         self.pps = 0.0;
         self.pps_counter = 0;
         self.health_status = SystemHealthStatus::Nominal;
+        self.control_ack_status = None;
+    }
+
+    /// Formats and stores a transient status badge for a binary `CONTROL_ACK` (`Kind = 45`) frame.
+    pub fn apply_control_ack(&mut self, ack: protocol::ControlAckData) {
+        let msg = if ack.applied {
+            format!(
+                "✓ {} OK · {:.1} ms ({}×)",
+                ack.kind_label(),
+                ack.roundtrip_ms(),
+                ack.attempts
+            )
+        } else {
+            format!("✗ {} TIMEOUT ({}×)", ack.kind_label(), ack.attempts)
+        };
+        self.control_ack_status = Some((
+            msg,
+            ack.applied,
+            Instant::now() + std::time::Duration::from_secs(6),
+        ));
     }
 
     /// Toggles the pause state of graph data streaming.
@@ -504,6 +527,13 @@ impl eframe::App for TelemetryApp {
         }
 
         while let Ok(sample) = self.rx.try_recv() {
+            if let Some(ack) = sample.control_ack {
+                self.apply_control_ack(ack);
+                if !sample.has_channel_data && !sample.has_rev3_aux {
+                    continue;
+                }
+            }
+
             self.packet_count += 1;
             self.pps_counter += 1;
 
@@ -570,6 +600,13 @@ impl eframe::App for TelemetryApp {
         if let Some((_, expire_time)) = &self.report_toast {
             if Instant::now() > *expire_time {
                 self.report_toast = None;
+            }
+        }
+
+        // Clear expired control ACK status badge
+        if let Some((_, _, expire_time)) = &self.control_ack_status {
+            if Instant::now() > *expire_time {
+                self.control_ack_status = None;
             }
         }
 
@@ -750,5 +787,38 @@ mod tests {
         assert_eq!(app.precision_mode, DisplayPrecisionMode::Detail);
         app.toggle_precision_mode();
         assert_eq!(app.precision_mode, DisplayPrecisionMode::Race);
+    }
+
+    #[test]
+    fn control_ack_status_formats_ok_and_timeout() {
+        let mut app = TelemetryApp::default();
+        assert!(app.control_ack_status.is_none());
+
+        app.apply_control_ack(protocol::ControlAckData {
+            cmd_id: 1,
+            cmd_kind: 1,
+            applied: true,
+            status: 0,
+            attempts: 1,
+            roundtrip_us: 12_000,
+        });
+        let (msg, ok, _) = app.control_ack_status.as_ref().expect("OK badge set");
+        assert!(ok);
+        assert!(msg.contains("FAN OK"));
+        assert!(msg.contains("12.0 ms"));
+        assert!(msg.contains("1×"));
+
+        app.apply_control_ack(protocol::ControlAckData {
+            cmd_id: 2,
+            cmd_kind: 2,
+            applied: false,
+            status: 1,
+            attempts: 6,
+            roundtrip_us: 210_000,
+        });
+        let (msg, ok, _) = app.control_ack_status.as_ref().expect("Timeout badge set");
+        assert!(!ok);
+        assert!(msg.contains("SIGN TIMEOUT"));
+        assert!(msg.contains("6×"));
     }
 }

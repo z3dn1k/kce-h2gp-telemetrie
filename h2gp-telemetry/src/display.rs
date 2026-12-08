@@ -267,6 +267,7 @@ impl MetricDisplayState {
                     rev3_aux: raw.rev3_aux,
                     has_channel_data: raw.has_channel_data,
                     has_rev3_aux: raw.has_rev3_aux,
+                    control_ack: None,
                 }
             };
             self.shown_sample = Some(published);
@@ -335,6 +336,7 @@ mod tests {
             rev3_aux: Default::default(),
             has_channel_data: true,
             has_rev3_aux: false,
+            control_ack: None,
         }
     }
 

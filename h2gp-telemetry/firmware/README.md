@@ -21,8 +21,8 @@ Spouštěj ze složky `h2gp-telemetry/firmware/` (nebo s `-d h2gp-telemetry/firm
 
 | Prostředí | Cíl | Použití |
 |---|---|---|
-| `xiao_esp32c3_bench` | Auto (`mcu/MCU.ino`) | Stolní testování / HIL obhajoba (simuluje INA228, pokud čipy chybí) |
-| `xiao_esp32c3_race` | Auto (`mcu/MCU.ino`) | Ostré závody (čte reálné registry INA228 `0x41` BATT a `0x40` FC) |
+| `xiao_esp32c3_bench` | Auto (`mcu/MCU.ino`) | **Testování jen s MCU** (přímý USB kabel do PC, `H2GP_MIRROR_USB=1`, simuluje INA228 pokud čipy chybí) |
+| `xiao_esp32c3_race` | Auto (`mcu/MCU.ino`) | **Závodění a/nebo testování s receiverem** (reálné INA228 `0x41`/`0x40`, ESP-NOW auto-unicast, `H2GP_MIRROR_USB=0`) |
 | `xiao_esp32c3_receiver` | Dongle (`receiver/receiver.ino`) | Ostrý pit-lane přijímač (čistý binární USB proud pro Rust dashboard) |
 | `xiao_esp32c3_receiver_debug` | Dongle (`receiver/receiver.ino`) | Diagnostika na Serial Monitoru (tiskne MAC, statistiky RF a RTT) |
 
@@ -30,7 +30,10 @@ Spouštěj ze složky `h2gp-telemetry/firmware/` (nebo s `-d h2gp-telemetry/firm
 # Kompilace všech profilů
 pio run
 
-# Nahrání do auta (ostrá verze)
+# Nahrání pro testování jen s MCU přes USB
+pio run -e xiao_esp32c3_bench --target upload
+
+# Nahrání do auta (závodění / testování s receiverem)
 pio run -e xiao_esp32c3_race --target upload
 
 # Nahrání do PC donglu
